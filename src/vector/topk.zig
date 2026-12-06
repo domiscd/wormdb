@@ -58,8 +58,8 @@ pub fn TopK(
                 return;
             }
 
-            // Full — replace root only if new item strictly beats current min.
-            if (scoreOf(item) <= scoreOf(self.buf[0])) return;
+            // Full — replace root only if new item strictly beats current min (NaN-safe).
+            if (!(scoreOf(item) > scoreOf(self.buf[0]))) return;
             self.buf[0] = item;
             siftDown(self.buf, 0);
         }
@@ -186,7 +186,8 @@ pub fn BoundedMaxHeap(
                 return;
             }
 
-            if (distOf(item) >= distOf(self.buf[0])) return;
+            // NaN-safe: non-finite / NaN distances must never poison the heap root.
+            if (!(distOf(item) < distOf(self.buf[0]))) return;
             self.buf[0] = item;
             siftDownMax(self.buf, 0);
         }

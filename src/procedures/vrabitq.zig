@@ -63,9 +63,9 @@ const CollectSumCtx = struct {
     sum: []f64,
     norm_scratch: []f32,
     normalize: bool,
-    keys_blob: std.ArrayListUnmanaged(u8) = .empty,
-    vecs_blob: std.ArrayListUnmanaged(f32) = .empty,
-    entries: std.ArrayListUnmanaged(CollectedEntry) = .empty,
+    keys_blob: std.ArrayList(u8) = .empty,
+    vecs_blob: std.ArrayList(f32) = .empty,
+    entries: std.ArrayList(CollectedEntry) = .empty,
     expected_dim: usize = 0,
     mismatches: usize = 0,
     oom: bool = false,
@@ -161,9 +161,9 @@ fn residualAndNormSq(v: []const f32, centroid: []const f32, residual_out: []f32)
     while (i < vec_dim) : (i += 8) {
         const r = @as(@Vector(8, f32), v[i..][0..8].*) - @as(@Vector(8, f32), centroid[i..][0..8].*);
         residual_out[i..][0..8].* = r;
-        acc = @mulAdd(@Vector(8, f32), r, r, acc);
+        acc = distance.fmaddVec(8, r, r, acc);
     }
-    var sum_sq: f32 = @reduce(.Add, acc);
+    var sum_sq: f32 = distance.hsumVec(8, acc);
     while (i < dim) : (i += 1) {
         const r = v[i] - centroid[i];
         residual_out[i] = r;
@@ -201,7 +201,7 @@ fn finalizeRotatedAndSerialize(
         const mask: u8 = @bitCast(r_chunk >= zero8);
         code_out[i / 8] = distance.BITREV_LUT[mask];
     }
-    abs_sum += @reduce(.Add, abs8);
+    abs_sum += distance.hsumVec(8, abs8);
 
     if (i < dim) {
         const byte_idx = i / 8;
@@ -444,7 +444,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     }
 
     // ── Emit JSON result ───────────────────────────────────────────
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.ensureTotalCapacity(ctx.allocator, namespace.len + 96);
     try json.appendSlice(ctx.allocator, "{\"namespace\":\"");

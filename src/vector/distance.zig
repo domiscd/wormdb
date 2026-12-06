@@ -29,7 +29,7 @@ pub const SIMD_LANES: usize = blk: {
         if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx)) break :blk 8;
         break :blk 4;
     }
-    if (arch == .aarch64 or arch == .aarch64_be) break :blk 4;
+    if (arch == .aarch64) break :blk 4;
     if (arch.isWasm()) {
         break :blk if (std.Target.wasm.featureSetHas(builtin.cpu.features, .simd128)) 4 else 1;
     }
@@ -38,9 +38,12 @@ pub const SIMD_LANES: usize = blk: {
 
 const has_hw_fma: bool = switch (builtin.cpu.arch) {
     .x86_64, .x86 => std.Target.x86.featureSetHas(builtin.cpu.features, .fma),
-    .aarch64, .aarch64_be => true,
+    .aarch64 => true,
     else => false,
 };
+
+const has_avx2: bool = (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .x86) and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
 
 const has_avx512f: bool = (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .x86) and
     std.Target.x86.featureSetHas(builtin.cpu.features, .avx512f);
@@ -51,7 +54,7 @@ const has_avx512_vpopcntdq: bool = (builtin.cpu.arch == .x86_64 or builtin.cpu.a
 const has_avx512vl: bool = (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .x86) and
     std.Target.x86.featureSetHas(builtin.cpu.features, .avx512vl);
 
-const is_aarch64: bool = (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .aarch64_be);
+const is_aarch64: bool = builtin.cpu.arch == .aarch64;
 
 const F32xN = @Vector(SIMD_LANES, f32);
 const ZERO: F32xN = @splat(0.0);
@@ -1051,6 +1054,45 @@ pub fn hamming(a: []const u8, b: []const u8) u32 {
                 acc += @as(@Vector(16, u16), @popCount(va ^ vb));
             }
             dist += @reduce(.Add, @as(@Vector(16, u32), acc));
+        }
+    } else if (comptime has_avx2) {
+        // AVX2 byte-level SIMD popcount (LLVM lowers @popCount(@Vector(32, u8)) to vpshufb
+        // nibble-LUT + vpaddb, flushing to u32 every <= 31 chunks before u8 overflow).
+        if (len >= 128) {
+            while (i + 32 <= len) {
+                var acc8: @Vector(32, u8) = @splat(0);
+                var iters: usize = 0;
+                while (i + 32 <= len and iters < 31) : ({
+                    i += 32;
+                    iters += 1;
+                }) {
+                    const va: @Vector(32, u8) = a[i..][0..32].*;
+                    const vb: @Vector(32, u8) = b[i..][0..32].*;
+                    acc8 += @popCount(va ^ vb);
+                }
+                dist += @reduce(.Add, @as(@Vector(32, u32), acc8));
+            }
+        } else {
+            var c0: u32 = 0;
+            var c1: u32 = 0;
+            var c2: u32 = 0;
+            var c3: u32 = 0;
+            const end32 = len - (len % 32);
+            while (i < end32) : (i += 32) {
+                const a0: u64 = @bitCast(a[i..][0..8].*);
+                const b0: u64 = @bitCast(b[i..][0..8].*);
+                const a1: u64 = @bitCast(a[i + 8 ..][0..8].*);
+                const b1: u64 = @bitCast(b[i + 8 ..][0..8].*);
+                const a2: u64 = @bitCast(a[i + 16 ..][0..8].*);
+                const b2: u64 = @bitCast(b[i + 16 ..][0..8].*);
+                const a3: u64 = @bitCast(a[i + 24 ..][0..8].*);
+                const b3: u64 = @bitCast(b[i + 24 ..][0..8].*);
+                c0 += @popCount(a0 ^ b0);
+                c1 += @popCount(a1 ^ b1);
+                c2 += @popCount(a2 ^ b2);
+                c3 += @popCount(a3 ^ b3);
+            }
+            dist += (c0 + c1) + (c2 + c3);
         }
     } else {
         // Explicit 4× u64 unroll with independent accumulators (AVX2/SSE2/wasm).
