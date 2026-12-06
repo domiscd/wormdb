@@ -41,42 +41,77 @@ const Metric = @import("../vector/metric.zig").Metric;
 
 const SHARD_COUNT: usize = 256;
 
+/// Unified single hash for both shard selection and per-shard hash-set probing.
+/// Shard index uses bits 24..31 so it is decorrelated from HashMapUnmanaged's
+/// low bucket index bits and high 7-bit fingerprint.
+pub inline fn keyHash(key: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, key);
+}
+
+pub inline fn shardIndexFromHash(h: u64) usize {
+    return @intCast((h >> 24) & (SHARD_COUNT - 1));
+}
+
 pub fn shardIndex(key: []const u8) usize {
-    var hash = std.hash.Fnv1a_64.init();
-    hash.update(key);
-    return @intCast(hash.final() & (SHARD_COUNT - 1));
+    return shardIndexFromHash(keyHash(key));
 }
 
-const Shard = struct {
-    /// Align each shard to a single 64-byte cache line (mutex 8B + unmanaged map 16B
-    /// = 24B padded to 64B). Zero cross-core false sharing AND the entire `[256]Shard`
-    /// table fits in 16 KiB (half of L1D).
-    mutex: core.compat.Mutex align(64),
-    data: std.StringHashMapUnmanaged(*Entry),
+const EntrySetCtx = struct {
+    pub fn hash(_: @This(), e: *Entry) u64 {
+        return keyHash(e.key);
+    }
+
+    pub fn eql(_: @This(), a: *Entry, b: *Entry) bool {
+        return std.mem.eql(u8, a.key, b.key);
+    }
 };
-comptime {
-    std.debug.assert(@sizeOf(Shard) <= 64);
-}
 
-const PrehashedStringCtx = struct {
+const EntryKeyAdapter = struct {
     h: u64,
 
     pub fn hash(self: @This(), _: []const u8) u64 {
         return self.h;
     }
 
-    pub fn eql(_: @This(), a: []const u8, b: []const u8) bool {
-        return std.mem.eql(u8, a, b);
+    pub fn eql(_: @This(), key: []const u8, entry: *Entry) bool {
+        return std.mem.eql(u8, key, entry.key);
     }
 };
 
+/// 9-byte/slot `*Entry` hash-set (8B pointer + 1B metadata), eliminating the
+/// 16B duplicate key slice per slot that `StringHashMapUnmanaged(*Entry)` paid.
+const ShardMap = std.HashMapUnmanaged(*Entry, void, EntrySetCtx, 80);
+
+const Shard = struct {
+    /// Align each shard to a single 64-byte cache line (mutex 8B + unmanaged map 16B
+    /// = 24B padded to 64B). Zero cross-core false sharing AND the entire `[256]Shard`
+    /// table fits in 16 KiB (half of L1D).
+    mutex: core.compat.Mutex align(64),
+    data: ShardMap,
+
+    inline fn getByHash(self: *const Shard, key: []const u8, kh: u64) ?*Entry {
+        return self.data.getKeyAdapted(key, EntryKeyAdapter{ .h = kh });
+    }
+
+    inline fn getByKey(self: *const Shard, key: []const u8) ?*Entry {
+        return self.getByHash(key, keyHash(key));
+    }
+};
+comptime {
+    std.debug.assert(@sizeOf(Shard) <= 64);
+}
+
 /// Remove `key` from a shard's hashmap + global ordered index. Caller must hold the
 /// shard lock and owns destroying the returned entry.
-fn shardRemoveLocked(store: *Store, shard: *Shard, key: []const u8) ?*Entry {
-    const removed = shard.data.fetchRemove(key) orelse return null;
+fn shardRemoveLockedHash(store: *Store, shard: *Shard, key: []const u8, kh: u64) ?*Entry {
+    const removed = shard.data.fetchRemoveAdapted(key, EntryKeyAdapter{ .h = kh }) orelse return null;
     store.ordered.remove(key);
     _ = store.live_keys.fetchSub(1, .monotonic);
-    return removed.value;
+    return removed.key;
+}
+
+fn shardRemoveLocked(store: *Store, shard: *Shard, key: []const u8) ?*Entry {
+    return shardRemoveLockedHash(store, shard, key, keyHash(key));
 }
 
 pub const LockPair = struct {
@@ -106,7 +141,7 @@ pub const Store = struct {
     /// What writers took out of the live set while `snapshot_reading`. Freed
     /// when the snapshot is done with it (`endSnapshotRead`).
     retired_mutex: core.compat.Mutex = .{},
-    retired: std.ArrayListUnmanaged(Retired) = .empty,
+    retired: std.ArrayList(Retired) = .empty,
     config: Config,
     /// Bump arena owning every snapshot-loaded entry (key, value, and Entry
     /// struct — flagged `arena_owned`). Snapshot data is overwhelmingly the
@@ -119,6 +154,14 @@ pub const Store = struct {
     /// on disk. The key and value of every snapshot-loaded entry are slices of it,
     /// so loading copies each byte once, straight from the file to where it stays.
     snapshot_bytes: []u8 = &.{},
+    /// Append-only immutable live value slabs: new entries and large values (`>= 256 B`)
+    /// allocate `[Entry | key | value]` in one contiguous bump slot whose address stays
+    /// valid and immutable until `Store.deinit()`, letting callers borrow live values
+    /// zero-copy via `isStable()` without duplicating vectors during live ingest.
+    live_slab_mutex: core.compat.Mutex = .{},
+    live_slabs: [MAX_LIVE_SLABS]LiveSlab = undefined,
+    live_slab_count: std.atomic.Value(usize) = .init(0),
+    live_slab_pos: usize = 0,
     /// Optional HNSW registry back-reference. Attached by main.zig after
     /// both objects exist; snapshot write/load use it when present.
     vector_registry: ?*NamespaceRegistry = null,
@@ -186,6 +229,12 @@ pub const Store = struct {
         self.vector_registry = registry;
     }
 
+    const MAX_LIVE_SLABS: usize = 2048;
+    const LiveSlab = struct {
+        ptr: [*]align(8) u8,
+        len: usize,
+    };
+
     const MAX_SEGMENTS: usize = 8;
     const NamedSegment = struct { name: []const u8, seg: *const Segment };
     const MAX_SSTS: usize = 4;
@@ -218,10 +267,11 @@ pub const Store = struct {
 
     /// True if the live shards contain `key` (regardless of any sst).
     fn containsLive(self: *Store, key: []const u8) bool {
-        const si = shardIndex(key);
+        const kh = keyHash(key);
+        const si = shardIndexFromHash(kh);
         self.shards[si].mutex.lock();
         defer self.shards[si].mutex.unlock();
-        return self.shards[si].data.contains(key);
+        return self.shards[si].getByHash(key, kh) != null;
     }
 
     /// True if ANY live key starts with `prefix` — O(log n) in a single ordered bucket.
@@ -345,9 +395,9 @@ pub const Store = struct {
         self.ordered.deinit();
         self.allocator.destroy(self.ordered);
         for (&self.shards) |*shard| {
-            var iter = shard.data.iterator();
-            while (iter.next()) |entry| {
-                self.destroyEntry(entry.value_ptr.*);
+            var iter = shard.data.keyIterator();
+            while (iter.next()) |entry_ptr| {
+                self.destroyEntry(entry_ptr.*);
             }
             shard.data.deinit(self.allocator);
         }
@@ -355,7 +405,62 @@ pub const Store = struct {
         self.snapshot_arena.deinit();
         if (self.snapshot_bytes.len > 0) self.allocator.free(self.snapshot_bytes);
         self.snapshot_bytes = &.{};
+        const n_slabs = self.live_slab_count.load(.acquire);
+        for (self.live_slabs[0..n_slabs]) |slab| {
+            self.allocator.free(slab.ptr[0..slab.len]);
+        }
+        self.live_slab_count.store(0, .release);
+        self.live_slab_pos = 0;
         self.seq_hints = @splat(.{});
+    }
+
+    /// Allocate `[Entry | key | value]` as one immutable, non-moving bump slot in
+    /// `live_slabs` (`arena_owned = true`). Returns `null` if the slab table is full
+    /// (caller falls back to normal heap allocation).
+    fn createStableEntry(self: *Store, key: []const u8, value: []const u8, is_worm: bool, timestamp: u64) StoreError!?*Entry {
+        const entry_size = @sizeOf(Entry);
+        const total_raw = std.math.add(usize, entry_size, std.math.add(usize, key.len, value.len) catch return error.OutOfMemory) catch return error.OutOfMemory;
+        const need = std.mem.alignForward(usize, total_raw, @alignOf(Entry));
+
+        self.live_slab_mutex.lock();
+        defer self.live_slab_mutex.unlock();
+
+        var slab_count = self.live_slab_count.load(.monotonic);
+        if (slab_count == 0 or self.live_slab_pos + need > self.live_slabs[slab_count - 1].len) {
+            if (slab_count >= MAX_LIVE_SLABS) return null;
+            // Gentle ramp so small test stores stay compact while 100k-1M ingest uses 4-8 MiB slabs.
+            const base_cap: usize = switch (slab_count) {
+                0 => 256 * 1024,
+                1 => 512 * 1024,
+                2 => 1 * 1024 * 1024,
+                3 => 2 * 1024 * 1024,
+                4...19 => 4 * 1024 * 1024,
+                else => 8 * 1024 * 1024,
+            };
+            const slab_len = @max(base_cap, need);
+            const raw = self.allocator.alignedAlloc(u8, .@"8", slab_len) catch return error.OutOfMemory;
+            self.live_slabs[slab_count] = .{ .ptr = raw.ptr, .len = slab_len };
+            self.live_slab_pos = 0;
+            slab_count += 1;
+            self.live_slab_count.store(slab_count, .release);
+        }
+
+        const slab = self.live_slabs[slab_count - 1];
+        const base = slab.ptr + self.live_slab_pos;
+        self.live_slab_pos += need;
+
+        const entry: *Entry = @ptrCast(@alignCast(base));
+        const key_dst = base + entry_size;
+        const val_dst = key_dst + key.len;
+        if (key.len > 0) @memcpy(key_dst[0..key.len], key);
+        if (value.len > 0) @memcpy(val_dst[0..value.len], value);
+        entry.* = .{
+            .key = key_dst[0..key.len],
+            .value = val_dst[0..value.len],
+            .timestamp = timestamp,
+            .flags = .{ .is_worm = is_worm, .is_deleted = false, .arena_owned = true },
+        };
+        return entry;
     }
 
     pub fn destroyEntry(self: *Store, entry: *Entry) void {
@@ -436,9 +541,10 @@ pub const Store = struct {
     /// superseded entry is destroyed only after both structures point at the
     /// new one (no dangling pointer is ever observable).
     fn shardPutLocked(self: *Store, shard: *Shard, entry: *Entry) StoreError!void {
+        const kh = keyHash(entry.key);
         try self.shardReservePutLocked(shard, entry.key);
-        if (!shard.data.contains(entry.key)) try self.orderedInsertLocked(shard, entry);
-        self.shardPutReservedLocked(shard, entry);
+        if (shard.getByHash(entry.key, kh) == null) try self.orderedInsertLocked(shard, entry);
+        self.shardPutReservedLockedHash(shard, entry, kh);
     }
 
     fn shardReservePutLocked(self: *Store, shard: *Shard, _: []const u8) StoreError!void {
@@ -446,17 +552,6 @@ pub const Store = struct {
         shard.data.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
     }
 
-    /// Add a NEW key's entry to the ordered index. This is the only fallible step
-    /// of publishing a new key besides the reservations, so it runs before the WAL
-    /// record is written: a failure is returned to the caller with nothing durable,
-    /// instead of leaving a key that `get` serves but scans and snapshots never see.
-    ///
-    /// Caller must hold the shard lock and keep it until the entry is either in the
-    /// shard hashmap (`shardPutReservedLocked`) or taken back out of the index
-    /// (`orderedUnindexLocked`). Readers that reach the entry through the index take
-    /// that same shard lock before touching it (`tryLock` on the fast scan paths, a
-    /// hashmap lookup under the lock on the others), so the half-published entry is
-    /// never read. `countPrefix` can include it for the duration of the write.
     fn orderedInsertLocked(self: *Store, shard: *Shard, entry: *Entry) StoreError!void {
         if (@import("builtin").is_test and self.fail_ordered_insert_for_test) return error.OutOfMemory;
         const si = (@intFromPtr(shard) - @intFromPtr(&self.shards[0])) / @sizeOf(Shard);
@@ -472,16 +567,17 @@ pub const Store = struct {
     /// Publish `entry` in the shard hashmap. Infallible: the caller has reserved
     /// hashmap capacity and, when the key is new to the shard, already added the
     /// entry to the ordered index with `orderedInsertLocked`.
-    fn shardPutReservedLocked(self: *Store, shard: *Shard, entry: *Entry) void {
-        if (shard.data.fetchRemove(entry.key)) |removed| {
-            // Existing key replaced (e.g. arena-owned snapshot entry superseded or WAL replay):
-            // update `ordered` value/key pointer under exclusive bucket lock BEFORE destroying `removed.value`.
-            shard.data.putAssumeCapacity(entry.key, entry);
+    fn shardPutReservedLockedHash(self: *Store, shard: *Shard, entry: *Entry, kh: u64) void {
+        const gop = shard.data.getOrPutAssumeCapacityAdapted(entry.key, EntryKeyAdapter{ .h = kh });
+        if (gop.found_existing) {
+            const old_entry = gop.key_ptr.*;
+            gop.key_ptr.* = entry;
             self.ordered.replaceValue(entry.key, entry);
-            self.destroyEntry(removed.value);
+            self.destroyEntry(old_entry);
             return;
         }
-        shard.data.putAssumeCapacity(entry.key, entry);
+        gop.key_ptr.* = entry;
+        gop.value_ptr.* = {};
         _ = self.live_keys.fetchAdd(1, .monotonic);
     }
 
@@ -489,27 +585,30 @@ pub const Store = struct {
     /// escape hatch. Caller must hold the key's shard lock. Unlike a raw
     /// `data.fetchRemove`, this keeps the ordered index in sync.
     pub fn deleteUnsafe(self: *Store, key: []const u8) void {
-        const shard = &self.shards[shardIndex(key)];
-        if (shardRemoveLocked(self, shard, key)) |removed| {
+        const kh = keyHash(key);
+        const shard = &self.shards[shardIndexFromHash(kh)];
+        if (shardRemoveLockedHash(self, shard, key, kh)) |removed| {
             self.destroyEntry(removed);
         }
     }
 
     /// Fast read — lock only the key shard.
     pub fn get(self: *Store, key: []const u8) ?*const Entry {
-        const si = shardIndex(key);
+        const kh = keyHash(key);
+        const si = shardIndexFromHash(kh);
         self.shards[si].mutex.lock();
         defer self.shards[si].mutex.unlock();
-        return self.shards[si].data.get(key);
+        return self.shards[si].getByHash(key, kh);
     }
 
     /// Safe read — copies value inside the shard lock using the caller's allocator.
     /// Prevents use-after-free when another thread deletes the key concurrently.
     /// Falls through to the frozen sst overlay on a live miss.
     pub fn getValueDupe(self: *Store, key: []const u8, alloc: std.mem.Allocator) !?[]const u8 {
-        const si = shardIndex(key);
+        const kh = keyHash(key);
+        const si = shardIndexFromHash(kh);
         self.shards[si].mutex.lock();
-        if (self.shards[si].data.get(key)) |entry| {
+        if (self.shards[si].getByHash(key, kh)) |entry| {
             defer self.shards[si].mutex.unlock();
             return try alloc.dupe(u8, entry.value);
         }
@@ -534,9 +633,10 @@ pub const Store = struct {
     /// into `buf`, and unlocks. Falls through to the frozen SST overlay on a live
     /// miss, matching `getValueDupe` semantics identically.
     pub fn getValueInto(self: *Store, key: []const u8, buf: []u8) GetIntoResult {
-        const si = shardIndex(key);
+        const kh = keyHash(key);
+        const si = shardIndexFromHash(kh);
         self.shards[si].mutex.lock();
-        if (self.shards[si].data.get(key)) |entry| {
+        if (self.shards[si].getByHash(key, kh)) |entry| {
             defer self.shards[si].mutex.unlock();
             if (entry.value.len > buf.len) return .{ .too_small = entry.value.len };
             @memcpy(buf[0..entry.value.len], entry.value);
@@ -565,9 +665,10 @@ pub const Store = struct {
         user_ctx: anytype,
         comptime cb: fn (@TypeOf(user_ctx), []const u8) void,
     ) bool {
-        const si = shardIndex(key);
+        const kh = keyHash(key);
+        const si = shardIndexFromHash(kh);
         self.shards[si].mutex.lock();
-        if (self.shards[si].data.get(key)) |entry| {
+        if (self.shards[si].getByHash(key, kh)) |entry| {
             defer self.shards[si].mutex.unlock();
             cb(user_ctx, entry.value);
             return true;
@@ -583,20 +684,34 @@ pub const Store = struct {
     /// True when `bytes` lie in what this store was opened from: the snapshot's
     /// key-value section, which every entry loaded from it points into.
     ///
-    /// Those bytes stay where they are and as they are until the store is
-    /// closed. A later write or delete of the key leaves them alone (the entry
-    /// gets a buffer of its own), so whoever reads a value with
-    /// `readWithCallback` and finds it here may go on reading these bytes with
-    /// no lock held, for as long as the store is open. They say what the key
-    /// held when the store was opened, not what it holds now: keeping up with
-    /// later writes is the caller's business.
-    ///
     /// Takes no lock, so it may be called from inside a read callback.
     pub fn inSnapshot(self: *const Store, bytes: []const u8) bool {
         if (bytes.len == 0 or self.snapshot_bytes.len == 0) return false;
         const first = @intFromPtr(self.snapshot_bytes.ptr);
         const at = @intFromPtr(bytes.ptr);
         return at >= first and at + bytes.len <= first + self.snapshot_bytes.len;
+    }
+
+    /// True when `bytes` lie in immutable store-lifetime memory — either the loaded
+    /// snapshot (`snapshot_bytes`) or an append-only live value slab (`live_slabs`).
+    /// Such bytes are never modified in place and never freed until `Store.deinit()`,
+    /// so callers may safely borrow pointers into them without holding any lock.
+    pub fn isStable(self: *const Store, bytes: []const u8) bool {
+        if (bytes.len == 0) return false;
+        if (self.inSnapshot(bytes)) return true;
+        const n = self.live_slab_count.load(.acquire);
+        if (n == 0) return false;
+        const at = @intFromPtr(bytes.ptr);
+        const end = at + bytes.len;
+        // Scan newest slabs first — hits on iteration 0 during live ingest.
+        var i: usize = n;
+        while (i > 0) {
+            i -= 1;
+            const slab = self.live_slabs[i];
+            const lo = @intFromPtr(slab.ptr);
+            if (at >= lo and end <= lo + slab.len) return true;
+        }
+        return false;
     }
 
     /// Stable receipt metadata for an entry, copied while the shard is locked.
@@ -608,11 +723,12 @@ pub const Store = struct {
     };
 
     pub fn getEntryMetadata(self: *Store, key: []const u8) ?EntryMetadata {
-        const si = shardIndex(key);
+        const kh = keyHash(key);
+        const si = shardIndexFromHash(kh);
         self.shards[si].mutex.lock();
         defer self.shards[si].mutex.unlock();
 
-        const entry = self.shards[si].data.get(key) orelse return null;
+        const entry = self.shards[si].getByHash(key, kh) orelse return null;
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(entry.value, &digest, .{});
         return .{
@@ -625,24 +741,40 @@ pub const Store = struct {
 
     /// Read without acquiring a lock. Caller must hold the key shard lock.
     pub fn getUnsafe(self: *Store, key: []const u8) ?*const Entry {
-        return self.shards[shardIndex(key)].data.get(key);
+        const kh = keyHash(key);
+        return self.shards[shardIndexFromHash(kh)].getByHash(key, kh);
     }
 
     /// Write without acquiring a lock and **without WAL**. Caller must hold
     /// the key shard lock. Used by procedure hot-path (`Ctx.set` / `setInt`).
-    ///
-    /// On `.full` persistence the durable path is `set` / `setWithTimestamp`
-    /// (or procedure `setDurable*`). Unsafe writes stay in the live map only
-    /// until the next snapshot — they must not enqueue WAL records or they
-    /// would pay WAL IO and be replayed on restart (#88).
     pub fn setUnsafe(self: *Store, key: []const u8, value: []const u8, is_worm: bool) StoreError!void {
-        return self.setInternalLockedNoWal(shardIndex(key), key, value, is_worm);
+        const kh = keyHash(key);
+        return self.setInternalLockedNoWal(shardIndexFromHash(kh), kh, key, value, is_worm);
     }
 
     /// Write — acquires only the key shard mutex.
-    /// WAL enqueue happens OUTSIDE the shard lock to avoid serializing all shards.
     pub fn set(self: *Store, key: []const u8, value: []const u8, is_worm: bool) StoreError!void {
         return self.setWithTimestamp(key, value, is_worm, @intCast(compat.nowMs()));
+    }
+
+    /// Store-lifetime immutable key/value slices returned by `setReturningStable`.
+    pub const StableSlice = struct {
+        key: []const u8,
+        value: []const u8,
+    };
+
+    /// Like `set`, and returns the stored immutable key + value slices when backed by a
+    /// store-lifetime `live_slab` (non-null for all stable writes), allowing callers
+    /// to borrow ids, vectors, metadata, and documents zero-copy immediately on live writes.
+    pub fn setReturningStable(self: *Store, key: []const u8, value: []const u8, is_worm: bool) StoreError!?StableSlice {
+        const ts: u64 = @intCast(compat.nowMs());
+        const stable = try self.setWithTimestampNoVectorSyncReturningStable(key, value, is_worm, ts, true);
+        if (self.vector_registry) |reg| {
+            if (reg.mayMatchFast(key)) {
+                self.syncVectorSetWithRegistry(reg, key, value, is_worm, ts);
+            }
+        }
+        return stable;
     }
 
     /// Write with caller-supplied timestamp metadata.
@@ -699,18 +831,17 @@ pub const Store = struct {
     /// Write with caller-supplied timestamp without triggering raw-SET HNSW sync
     /// (used by `applyVinsert` / `applyVbulkinsert`, which manage HNSW updates directly).
     pub fn setWithTimestampNoVectorSync(self: *Store, key: []const u8, value: []const u8, is_worm: bool, timestamp: u64) StoreError!void {
-        const si = shardIndex(key);
-        const shard = &self.shards[si];
+        _ = try self.setWithTimestampNoVectorSyncReturningStable(key, value, is_worm, timestamp, false);
+    }
 
-        // Lock hierarchy:
-        //   wal_enqueue_mutex (compaction / direct-WAL exclusion)
-        //     -> snapshot_mutex
-        //       -> shards[si].mutex
-        //         -> wal.lanes[si & WAL_LANE_MASK].mutex (leaf mutex for background byte-ring)
+    fn setWithTimestampNoVectorSyncReturningStable(self: *Store, key: []const u8, value: []const u8, is_worm: bool, timestamp: u64, prefer_stable: bool) StoreError!?StableSlice {
+        const kh = keyHash(key);
+        const si = shardIndexFromHash(kh);
+        const shard = &self.shards[si];
+        var stable_val: ?StableSlice = null;
+
         if (self.config.persistence == .full) {
             const flags = EntryFlags{ .is_worm = is_worm, .is_deleted = false };
-            // Pre-serialize and CRC32C-hash into a stack buffer (heap fallback > 4 KiB)
-            // outside all locks so concurrent producers parallelize hashing with zero malloc churn.
             const total_len = Wal.setRecordSize(key.len, value.len);
             var stack_buf: [4096]u8 = undefined;
             const heap_buf: ?[]u8 = if (total_len > stack_buf.len)
@@ -727,37 +858,30 @@ pub const Store = struct {
             );
 
             if (self.wal.?.writer_started) {
-                // Background WAL writer mode (sync_writes=true, truncation disabled):
-                // Lock only shard.mutex -> leaf wal.lanes[si & WAL_LANE_MASK].mutex.
-                // Never acquire wal_enqueue_mutex after shard.mutex.
                 shard.mutex.lock();
                 defer shard.mutex.unlock();
 
-                const existing = shard.data.get(key);
+                const existing = shard.getByHash(key, kh);
                 if (existing) |ex| {
                     if (ex.flags.is_worm) return error.WormViolation;
                 } else if (self.sstHit(key)) |frozen| {
                     if (frozen.is_worm) return error.WormViolation;
                 }
 
-                const prepared = try self.prepareUpsertLocked(shard, existing, key, value, is_worm, timestamp);
+                const prepared = try self.prepareUpsertLocked(shard, existing, key, value, is_worm, timestamp, prefer_stable);
                 self.wal.?.commitRecordBytesForLane(si, record) catch {
                     self.abortPreparedUpsert(prepared);
                     return error.IoError;
                 };
-                self.commitPreparedUpsertLocked(shard, prepared, value, is_worm, timestamp);
-                return;
+                return self.commitPreparedUpsertLocked(shard, prepared, kh, value, is_worm, timestamp);
             }
 
-            // Direct WAL file mode (!writer_started): hold wal_enqueue_mutex -> shard.mutex
-            // across reserve + direct WAL write + live map commit so maybeSnapshotAndTruncate
-            // cannot interleave (#92).
             self.wal_enqueue_mutex.lock();
             {
                 shard.mutex.lock();
                 defer shard.mutex.unlock();
 
-                const existing = shard.data.get(key);
+                const existing = shard.getByHash(key, kh);
                 if (existing) |ex| {
                     if (ex.flags.is_worm) {
                         self.wal_enqueue_mutex.unlock();
@@ -770,7 +894,7 @@ pub const Store = struct {
                     }
                 }
 
-                const prepared = self.prepareUpsertLocked(shard, existing, key, value, is_worm, timestamp) catch |err| {
+                const prepared = self.prepareUpsertLocked(shard, existing, key, value, is_worm, timestamp, prefer_stable) catch |err| {
                     self.wal_enqueue_mutex.unlock();
                     return err;
                 };
@@ -779,24 +903,25 @@ pub const Store = struct {
                     self.wal_enqueue_mutex.unlock();
                     return error.IoError;
                 };
-                self.commitPreparedUpsertLocked(shard, prepared, value, is_worm, timestamp);
+                stable_val = self.commitPreparedUpsertLocked(shard, prepared, kh, value, is_worm, timestamp);
             }
             self.wal_enqueue_mutex.unlock();
         } else {
             shard.mutex.lock();
             defer shard.mutex.unlock();
-            const existing = shard.data.get(key);
+            const existing = shard.getByHash(key, kh);
             if (existing) |ex| {
                 if (ex.flags.is_worm) return error.WormViolation;
             } else if (self.sstHit(key)) |frozen| {
                 if (frozen.is_worm) return error.WormViolation;
             }
-            try self.upsertShardLocked(shard, existing, key, value, is_worm, timestamp);
+            stable_val = try self.upsertShardLocked(shard, existing, kh, key, value, is_worm, timestamp, prefer_stable);
         }
 
         if (self.config.persistence == .full) {
             self.maybeSnapshotAndTruncate() catch {};
         }
+        return stable_val;
     }
 
     const PreparedUpsert = union(enum) {
@@ -817,25 +942,31 @@ pub const Store = struct {
         value: []const u8,
         is_worm: bool,
         timestamp: u64,
+        prefer_stable: bool,
     ) StoreError!PreparedUpsert {
         if (@import("builtin").is_test and self.fail_put_reserve_for_test) return error.OutOfMemory;
-        if (existing_opt) |existing| {
-            if (!existing.flags.arena_owned) {
-                // Over the old bytes only while no snapshot is reading them. The
-                // flag cannot turn on before this write is committed: it is set
-                // with every shard locked, this one included.
-                if (existing.value.len == value.len and !self.snapshot_reading.load(.acquire)) {
-                    return .{ .in_place_same_len = existing };
+        if (!prefer_stable) {
+            if (existing_opt) |existing| {
+                if (!existing.flags.arena_owned) {
+                    if (existing.value.len == value.len and !self.snapshot_reading.load(.acquire)) {
+                        return .{ .in_place_same_len = existing };
+                    }
+                    const new_val = self.allocator.dupe(u8, value) catch return error.OutOfMemory;
+                    return .{ .in_place_new_val = .{ .entry = existing, .new_val = new_val } };
                 }
-                const new_val = self.allocator.dupe(u8, value) catch return error.OutOfMemory;
-                return .{ .in_place_new_val = .{ .entry = existing, .new_val = new_val } };
             }
         }
         try self.shardReservePutLocked(shard, key);
-        const entry = try self.createMemoryEntry(key, value, is_worm, timestamp);
-        // A key that is new to the shard is indexed now, while failing is still
-        // free; an arena-owned entry being superseded is already in the index and
-        // only has its pointer swapped at commit.
+        // Place immutable-candidate entries (explicit `setReturningStable`, or any
+        // value >= 64B such as drawer/vector records) in append-only `live_slabs` so
+        // callers can zero-copy borrow via `isStable()`, while keeping tiny mutable
+        // counters (< 64B) on the normal heap for in-place update.
+        const use_slab = prefer_stable or value.len >= 64;
+        const entry = if (use_slab)
+            (try self.createStableEntry(key, value, is_worm, timestamp)) orelse
+                try self.createMemoryEntry(key, value, is_worm, timestamp)
+        else
+            try self.createMemoryEntry(key, value, is_worm, timestamp);
         const is_new = existing_opt == null;
         if (is_new) {
             self.orderedInsertLocked(shard, entry) catch |err| {
@@ -861,24 +992,28 @@ pub const Store = struct {
         self: *Store,
         shard: *Shard,
         prepared: PreparedUpsert,
+        kh: u64,
         value: []const u8,
         is_worm: bool,
         timestamp: u64,
-    ) void {
+    ) ?StableSlice {
         switch (prepared) {
             .in_place_same_len => |existing| {
                 @memcpy(@constCast(existing.value), value);
                 existing.timestamp = timestamp;
                 existing.flags = .{ .is_worm = is_worm, .is_deleted = false };
+                return null;
             },
             .in_place_new_val => |p| {
                 self.retire(.{ .bytes = p.entry.value });
                 p.entry.value = p.new_val;
                 p.entry.timestamp = timestamp;
                 p.entry.flags = .{ .is_worm = is_worm, .is_deleted = false };
+                return null;
             },
             .put_entry => |p| {
-                self.shardPutReservedLocked(shard, p.entry);
+                self.shardPutReservedLockedHash(shard, p.entry, kh);
+                return if (p.entry.flags.arena_owned) .{ .key = p.entry.key, .value = p.entry.value } else null;
             },
         }
     }
@@ -890,13 +1025,15 @@ pub const Store = struct {
         self: *Store,
         shard: *Shard,
         existing_opt: ?*Entry,
+        kh: u64,
         key: []const u8,
         value: []const u8,
         is_worm: bool,
         timestamp: u64,
-    ) StoreError!void {
-        const prepared = try self.prepareUpsertLocked(shard, existing_opt, key, value, is_worm, timestamp);
-        self.commitPreparedUpsertLocked(shard, prepared, value, is_worm, timestamp);
+        prefer_stable: bool,
+    ) StoreError!?StableSlice {
+        const prepared = try self.prepareUpsertLocked(shard, existing_opt, key, value, is_worm, timestamp, prefer_stable);
+        return self.commitPreparedUpsertLocked(shard, prepared, kh, value, is_worm, timestamp);
     }
 
     /// Append a vector-insert metadata record to the WAL. The vector bytes
@@ -986,20 +1123,18 @@ pub const Store = struct {
     /// In-memory put under an already-held shard lock. Never touches the WAL
     /// or snapshot truncation (callers that need durability use `set` /
     /// `setWithTimestamp`). Enforces live and frozen WORM immutability.
-    fn setInternalLockedNoWal(self: *Store, si: usize, key: []const u8, value: []const u8, is_worm: bool) StoreError!void {
+    fn setInternalLockedNoWal(self: *Store, si: usize, kh: u64, key: []const u8, value: []const u8, is_worm: bool) StoreError!void {
         const shard = &self.shards[si];
         const timestamp: u64 = @intCast(compat.nowMs());
 
-        const existing = shard.data.get(key);
+        const existing = shard.getByHash(key, kh);
         if (existing) |ex| {
             if (ex.flags.is_worm) return error.WormViolation;
         } else if (self.sstHit(key)) |frozen| {
-            // A frozen WORM key may not be shadowed by a live write — that
-            // would silently serve the new value over the immutable one.
             if (frozen.is_worm) return error.WormViolation;
         }
 
-        try self.upsertShardLocked(shard, existing, key, value, is_worm, timestamp);
+        _ = try self.upsertShardLocked(shard, existing, kh, key, value, is_worm, timestamp, false);
     }
 
     /// Allocate an Entry that is not backed by a WAL record (snapshot/none
@@ -1018,23 +1153,23 @@ pub const Store = struct {
 
     /// Delete a key.
     pub fn delete(self: *Store, key: []const u8) StoreError!void {
-        const si = shardIndex(key);
+        const kh = keyHash(key);
+        const si = shardIndexFromHash(kh);
         var did_exist = false;
         {
-            // Lock order: wal_enqueue_mutex (when compaction is possible) -> shard.mutex -> wal.lanes[si & WAL_LANE_MASK].mutex.
             const need_compaction_lock = self.config.persistence == .full and !self.wal.?.writer_started;
             if (need_compaction_lock) self.wal_enqueue_mutex.lock();
             defer if (need_compaction_lock) self.wal_enqueue_mutex.unlock();
             const shard = &self.shards[si];
             shard.mutex.lock();
             defer shard.mutex.unlock();
-            const existing = shard.data.get(key) orelse return;
+            const existing = shard.getByHash(key, kh) orelse return;
             if (existing.flags.is_worm) return error.WormViolation;
             if (self.config.persistence == .full) {
                 self.wal.?.appendDeleteForLane(si, key) catch return error.IoError;
             }
 
-            if (shardRemoveLocked(self, shard, key)) |removed| {
+            if (shardRemoveLockedHash(self, shard, key, kh)) |removed| {
                 self.destroyEntry(removed);
                 did_exist = true;
             }
@@ -1053,10 +1188,11 @@ pub const Store = struct {
     }
 
     pub fn exists(self: *Store, key: []const u8) bool {
-        const si = shardIndex(key);
+        const kh = keyHash(key);
+        const si = shardIndexFromHash(kh);
         self.shards[si].mutex.lock();
         defer self.shards[si].mutex.unlock();
-        return self.shards[si].data.contains(key);
+        return self.shards[si].getByHash(key, kh) != null;
     }
 
     pub fn count(self: *Store) usize {
@@ -1097,9 +1233,10 @@ pub const Store = struct {
             shard.mutex.lock();
             defer shard.mutex.unlock();
 
-            var iter = shard.data.iterator();
-            while (iter.next()) |entry| {
-                callback(ctx, entry.value_ptr.*.key, entry.value_ptr.*.value, entry.value_ptr.*.flags.is_worm);
+            var iter = shard.data.keyIterator();
+            while (iter.next()) |entry_ptr| {
+                const e = entry_ptr.*;
+                callback(ctx, e.key, e.value, e.flags.is_worm);
             }
         }
     }
@@ -1218,7 +1355,7 @@ pub const Store = struct {
     }
 
     fn scanHeapOffer(
-        results: *std.ArrayListUnmanaged(ScanResult),
+        results: *std.ArrayList(ScanResult),
         alloc: std.mem.Allocator,
         limit: usize,
         cut: ScanCut,
@@ -1295,7 +1432,7 @@ pub const Store = struct {
         // probes while remaining 100% deadlock-free (any `tryLock()` miss immediately
         // drops `bucket.lock` and falls through to the lock-decoupled path below).
         if (self.sst_count == 0 and prefix.len > 0) fast_path: {
-            var out: std.ArrayListUnmanaged(ScanResult) = .empty;
+            var out: std.ArrayList(ScanResult) = .empty;
             var keep_out = false;
             defer if (!keep_out) {
                 for (out.items) |r| {
@@ -1314,27 +1451,14 @@ pub const Store = struct {
             if (pre_cap > 0) {
                 try out.ensureTotalCapacity(alloc, pre_cap);
             }
-            const use_p8_fast = prefix.len <= 8;
-            const p8_mask: u64 = if (prefix.len >= 8)
-                std.math.maxInt(u64)
-            else
-                (~@as(u64, 0)) << @intCast((8 - prefix.len) * 8);
-            const p8_target: u64 = btree_mod.loadPrefix8(prefix) & p8_mask;
-
             if (limit > 0 and cut == .last) {
                 if (b.seekLast(prefix, after)) |start| {
                     var leaf: ?*OrderedIndex.LeafNode = start.leaf;
                     var idx = start.idx;
                     while (leaf) |lf| {
                         while (true) {
-                            const slot = &lf.slots[idx];
-                            const k = slot.key.slice();
-                            if (use_p8_fast) {
-                                if ((lf.prefix8[idx] & p8_mask) != p8_target or k.len < prefix.len) {
-                                    leaf = null;
-                                    break;
-                                }
-                            } else if (!std.mem.startsWith(u8, k, prefix)) {
+                            const k = lf.slotKey(idx);
+                            if (!std.mem.startsWith(u8, k, prefix)) {
                                 leaf = null;
                                 break;
                             }
@@ -1345,17 +1469,16 @@ pub const Store = struct {
                                 }
                             }
                             if (idx >= 2) {
-                                const pf = &lf.slots[idx - 2];
-                                @prefetch(pf.value, .{ .rw = .read, .locality = 1, .cache = .data });
-                                @prefetch(&self.shards[pf.shard_idx], .{ .rw = .write, .locality = 1, .cache = .data });
+                                @prefetch(lf.slotValue(idx - 2), .{ .rw = .read, .locality = 1, .cache = .data });
+                                @prefetch(&self.shards[lf.slotShard(idx - 2)], .{ .rw = .write, .locality = 1, .cache = .data });
                             }
-                            const shard = &self.shards[slot.shard_idx];
+                            const shard = &self.shards[lf.slotShard(idx)];
                             if (!shard.mutex.tryLock()) {
                                 b.lock.unlockShared();
                                 b_locked = false;
                                 break :fast_path;
                             }
-                            const e = slot.value;
+                            const e = lf.slotValue(idx);
                             const val_copy = alloc.dupe(u8, e.value) catch |err| {
                                 shard.mutex.unlock();
                                 return err;
@@ -1406,29 +1529,22 @@ pub const Store = struct {
                     while (leaf) |lf| {
                         const cnt: usize = lf.hdr.count;
                         while (idx < cnt) : (idx += 1) {
-                            const slot = &lf.slots[idx];
-                            const k = slot.key.slice();
-                            if (use_p8_fast) {
-                                if ((lf.prefix8[idx] & p8_mask) != p8_target or k.len < prefix.len) {
-                                    leaf = null;
-                                    break;
-                                }
-                            } else if (!std.mem.startsWith(u8, k, prefix)) {
+                            const k = lf.slotKey(idx);
+                            if (!std.mem.startsWith(u8, k, prefix)) {
                                 leaf = null;
                                 break;
                             }
                             if (idx + 2 < cnt) {
-                                const pf = &lf.slots[idx + 2];
-                                @prefetch(pf.value, .{ .rw = .read, .locality = 1, .cache = .data });
-                                @prefetch(&self.shards[pf.shard_idx], .{ .rw = .write, .locality = 1, .cache = .data });
+                                @prefetch(lf.slotValue(idx + 2), .{ .rw = .read, .locality = 1, .cache = .data });
+                                @prefetch(&self.shards[lf.slotShard(idx + 2)], .{ .rw = .write, .locality = 1, .cache = .data });
                             }
-                            const shard = &self.shards[slot.shard_idx];
+                            const shard = &self.shards[lf.slotShard(idx)];
                             if (!shard.mutex.tryLock()) {
                                 b.lock.unlockShared();
                                 b_locked = false;
                                 break :fast_path;
                             }
-                            const e = slot.value;
+                            const e = lf.slotValue(idx);
                             const val_copy = alloc.dupe(u8, e.value) catch |err| {
                                 shard.mutex.unlock();
                                 return err;
@@ -1489,7 +1605,7 @@ pub const Store = struct {
         // the exact `<= limit` keys in strict global ascending order — zero heap
         // sifting, zero eviction churn, zero post-sort!
         if (self.sst_count == 0) {
-            var out: std.ArrayListUnmanaged(ScanResult) = .empty;
+            var out: std.ArrayList(ScanResult) = .empty;
             errdefer {
                 for (out.items) |r| {
                     alloc.free(r.key);
@@ -1504,7 +1620,7 @@ pub const Store = struct {
                 const k = collected.keySlice(ref);
                 const shard = &self.shards[ref.shard_idx];
                 shard.mutex.lock();
-                const entry_opt = shard.data.getAdapted(k, PrehashedStringCtx{ .h = ref.key_hash });
+                const entry_opt = shard.getByHash(k, ref.key_hash);
                 if (entry_opt) |e| {
                     const key_copy = alloc.dupe(u8, e.key) catch |err| {
                         shard.mutex.unlock();
@@ -1532,7 +1648,7 @@ pub const Store = struct {
         }
 
         // SST overlay path: merge live results + frozen SST ranges with bounded heap.
-        var results: std.ArrayListUnmanaged(ScanResult) = .empty;
+        var results: std.ArrayList(ScanResult) = .empty;
         errdefer {
             for (results.items) |r| {
                 alloc.free(r.key);
@@ -1551,7 +1667,7 @@ pub const Store = struct {
             const k = collected.keySlice(ref);
             const shard = &self.shards[ref.shard_idx];
             shard.mutex.lock();
-            const entry_opt = shard.data.getAdapted(k, PrehashedStringCtx{ .h = ref.key_hash });
+            const entry_opt = shard.getByHash(k, ref.key_hash);
             if (entry_opt) |e| {
                 const offered = scanHeapOffer(&results, alloc, limit, cut, prefix_len, e.key, e.value, e.timestamp, e.flags.is_worm) catch |err| {
                     shard.mutex.unlock();
@@ -1703,7 +1819,7 @@ pub const Store = struct {
         ) ScanAction,
     ) error{OutOfMemory}!void {
         var cursor_stack: [512]u8 = undefined;
-        var cursor_heap: std.ArrayListUnmanaged(u8) = .empty;
+        var cursor_heap: std.ArrayList(u8) = .empty;
         defer cursor_heap.deinit(self.allocator);
         var cursor: ?[]const u8 = null;
         var fast_done = false;
@@ -1724,14 +1840,18 @@ pub const Store = struct {
                 var leaf: ?*OrderedIndex.LeafNode = start.leaf;
                 var idx = start.idx;
                 while (leaf) |lf| {
-                    while (idx < lf.hdr.count) : (idx += 1) {
-                        const slot = &lf.slots[idx];
-                        const k = slot.key.slice();
+                    const cnt: usize = lf.hdr.count;
+                    while (idx < cnt) : (idx += 1) {
+                        const k = lf.slotKey(idx);
                         if (!std.mem.startsWith(u8, k, prefix)) {
                             fast_done = true;
                             break :fast_cb;
                         }
-                        const shard = &self.shards[slot.shard_idx];
+                        if (idx + 2 < cnt) {
+                            @prefetch(lf.slotValue(idx + 2), .{ .rw = .read, .locality = 1, .cache = .data });
+                            @prefetch(&self.shards[lf.slotShard(idx + 2)], .{ .rw = .write, .locality = 1, .cache = .data });
+                        }
+                        const shard = &self.shards[lf.slotShard(idx)];
                         if (!shard.mutex.tryLock()) {
                             if (prev_yielded) |pk| {
                                 if (pk.len <= cursor_stack.len) {
@@ -1747,7 +1867,7 @@ pub const Store = struct {
                             b_locked = false;
                             break :fast_cb;
                         }
-                        const e = slot.value;
+                        const e = lf.slotValue(idx);
                         const action = callback(context, e.key, e.value, e.timestamp, e.flags.is_worm);
                         shard.mutex.unlock();
                         if (action == .stop) return;
@@ -1775,7 +1895,7 @@ pub const Store = struct {
                     const k = chunk.keySlice(ref);
                     const shard = &self.shards[ref.shard_idx];
                     shard.mutex.lock();
-                    if (shard.data.getAdapted(k, PrehashedStringCtx{ .h = ref.key_hash })) |e| {
+                    if (shard.getByHash(k, ref.key_hash)) |e| {
                         const action = callback(context, e.key, e.value, e.timestamp, e.flags.is_worm);
                         shard.mutex.unlock();
                         if (action == .stop) return;
@@ -1816,7 +1936,10 @@ pub const Store = struct {
     /// Count keys matching a prefix. O(log n) in a single ordered B+Tree bucket
     /// via maintained subtree counts — no allocation, no walking of matches.
     pub fn countPrefix(self: *Store, prefix: []const u8) usize {
-        var total: usize = self.ordered.countPrefix(prefix);
+        var total: usize = if (prefix.len == 0)
+            self.live_keys.load(.monotonic)
+        else
+            self.ordered.countPrefix(prefix);
         for (self.ssts_buf[0..self.sst_count]) |sst| {
             const range = sst.prefixRange(prefix);
             total += range.hi - range.lo;
@@ -1917,7 +2040,7 @@ pub const Store = struct {
 
     const WalVectorTracker = struct {
         allocator: std.mem.Allocator,
-        entries: std.ArrayListUnmanaged(NsDelta) = .empty,
+        entries: std.ArrayList(NsDelta) = .empty,
 
         const NsDelta = struct {
             namespace: []u8,
@@ -1999,11 +2122,12 @@ pub const Store = struct {
             }
             switch (record) {
                 .set => |set_rec| {
-                    const shard = &self.shards[shardIndex(set_rec.key)];
+                    const kh = keyHash(set_rec.key);
+                    const shard = &self.shards[shardIndexFromHash(kh)];
 
                     // WORM-replay guard (proof spine): a replayed set must
                     // never overwrite an existing WORM entry.
-                    if (shard.data.get(set_rec.key)) |existing| {
+                    if (shard.getByHash(set_rec.key, kh)) |existing| {
                         if (existing.flags.is_worm) {
                             self.allocator.free(set_rec.key);
                             self.allocator.free(set_rec.value);
@@ -2013,31 +2137,50 @@ pub const Store = struct {
 
                     try tracker.noteKey(set_rec.key);
 
-                    const entry = self.allocator.create(Entry) catch |err| {
-                        self.allocator.free(set_rec.key);
-                        self.allocator.free(set_rec.value);
-                        return err;
-                    };
-                    entry.* = .{
-                        .key = set_rec.key,
-                        .value = set_rec.value,
-                        .timestamp = set_rec.timestamp,
-                        .flags = set_rec.flags,
+                    // Put replayed records >= 28B into immutable `live_slabs` so reopened
+                    // WAL-replayed drawers (even small 4-d records) also zero-copy borrow via `isStable()`.
+                    const entry: *Entry = if (set_rec.value.len >= 28) blk: {
+                        if (try self.createStableEntry(set_rec.key, set_rec.value, set_rec.flags.is_worm, set_rec.timestamp)) |slab_entry| {
+                            self.allocator.free(set_rec.key);
+                            self.allocator.free(set_rec.value);
+                            break :blk slab_entry;
+                        }
+                        const e = self.allocator.create(Entry) catch |err| {
+                            self.allocator.free(set_rec.key);
+                            self.allocator.free(set_rec.value);
+                            return err;
+                        };
+                        e.* = .{
+                            .key = set_rec.key,
+                            .value = set_rec.value,
+                            .timestamp = set_rec.timestamp,
+                            .flags = set_rec.flags,
+                        };
+                        break :blk e;
+                    } else blk: {
+                        const e = self.allocator.create(Entry) catch |err| {
+                            self.allocator.free(set_rec.key);
+                            self.allocator.free(set_rec.value);
+                            return err;
+                        };
+                        e.* = .{
+                            .key = set_rec.key,
+                            .value = set_rec.value,
+                            .timestamp = set_rec.timestamp,
+                            .flags = set_rec.flags,
+                        };
+                        break :blk e;
                     };
                     errdefer self.destroyEntry(entry);
-                    // shardPutLocked replaces any prior version of the key
-                    // atomically (and leaves the shard untouched on error).
                     try self.shardPutLocked(shard, entry);
                 },
                 .delete => |key| {
-                    const shard = &self.shards[shardIndex(key)];
-                    // WORM-replay guard (proof spine): never delete a WORM
-                    // entry during replay; shardRemoveLocked keeps the
-                    // ordered index in sync for the non-WORM path.
-                    if (shard.data.get(key)) |existing| {
+                    const kh = keyHash(key);
+                    const shard = &self.shards[shardIndexFromHash(kh)];
+                    if (shard.getByHash(key, kh)) |existing| {
                         if (!existing.flags.is_worm) {
                             try tracker.noteKey(key);
-                            if (shardRemoveLocked(self, shard, key)) |removed| {
+                            if (shardRemoveLockedHash(self, shard, key, kh)) |removed| {
                                 self.destroyEntry(removed);
                             }
                         }
@@ -2370,13 +2513,21 @@ pub const Store = struct {
         defer snap_arena.deinit();
         const snap_alloc = snap_arena.allocator();
 
-        var records: std.ArrayListUnmanaged(SnapRec) = .empty;
+        var records: std.ArrayList(SnapRec) = .empty;
 
-        var hnsw_trailer: std.ArrayListUnmanaged(u8) = .empty;
+        var hnsw_trailer: std.ArrayList(u8) = .empty;
         defer hnsw_trailer.deinit(self.allocator);
 
+        // Flush WAL BEFORE locking all 256 shards so we never hold all shard locks
+        // across an fsync. Once all 256 shard locks are held below, every write whose
+        // WAL record is at or before `wal.batch_end` has already completed its shard
+        // update (because writers hold `shard.mutex` across WAL enqueue + shard commit),
+        // so `batch_end` is guaranteed to be covered by the listed snapshot state.
+        if (sealed != null) try self.wal.?.flushAll();
+
         // Runs on every way out, after the shard locks are released.
-        defer self.endSnapshotRead();
+        var read_ended = false;
+        defer if (!read_ended) self.endSnapshotRead();
 
         {
             for (&self.shards) |*shard| shard.mutex.lock();
@@ -2390,7 +2541,7 @@ pub const Store = struct {
 
             const VisitCtx = struct {
                 snap_alloc: std.mem.Allocator,
-                records: *std.ArrayListUnmanaged(SnapRec),
+                records: *std.ArrayList(SnapRec),
             };
             var vctx = VisitCtx{
                 .snap_alloc = snap_alloc,
@@ -2409,12 +2560,10 @@ pub const Store = struct {
                 }
             }.visit);
 
-            // Capture HNSW while shards are still locked so the trailer matches
-            // the listed KV set (Copilot: unlocked writeTo raced with vinsert).
             if (self.vector_registry) |reg| {
                 if (reg.map.count() > 0) {
                     const MemWriter = struct {
-                        list: *std.ArrayListUnmanaged(u8),
+                        list: *std.ArrayList(u8),
                         allocator: std.mem.Allocator,
                         pub fn writeAll(mw: *@This(), data: []const u8) !void {
                             try mw.list.appendSlice(mw.allocator, data);
@@ -2428,10 +2577,11 @@ pub const Store = struct {
                 }
             }
 
-            // Still under every shard lock: no write is between queueing its record and
-            // updating its shard, so the log up to here is exactly what was just listed.
-            // The WAL writer needs no shard lock, so waiting for it here cannot deadlock.
-            if (sealed) |out| out.* = try self.wal.?.flushedLen();
+            // O(1) non-blocking cut: every record in 0..batch_end is already reflected
+            // in the locked shards just listed above. If a writer arrived between our
+            // pre-flush and locking all shards, those extra records stay in the WAL tail
+            // past `batch_end` and replay idempotently on restart.
+            if (sealed) |out| out.* = self.wal.?.batch_end.load(.seq_cst);
         }
         if (@import("builtin").is_test) {
             if (self.after_snapshot_cut_for_test) |hook| hook(self);
@@ -2482,6 +2632,11 @@ pub const Store = struct {
         }
 
         try writer.flush();
+        // All record bytes are now written out of live memory — release snapshot_reading
+        // immediately before slow fsync and rename so retired buffers are freed right away.
+        self.endSnapshotRead();
+        read_ended = true;
+
         if (@import("builtin").is_test and self.fail_snapshot_sync_for_test) {
             return error.InjectedSnapshotSyncFailure;
         }
@@ -2489,7 +2644,7 @@ pub const Store = struct {
         compat.File.close(snapshot_file);
         file_open = false;
 
-        try compat.Dir.rename(core.compat.cwd(), temp_snapshot_path, self.config.snapshot_path);
+        try compat.Dir.renameReplace(core.compat.cwd(), temp_snapshot_path, self.config.snapshot_path);
         renamed = true;
 
         if (@import("builtin").is_test and self.fail_snapshot_dir_sync_for_test) {
@@ -2651,9 +2806,9 @@ pub const Store = struct {
 
         std.log.info("Loading snapshot: {d} entries...", .{entry_count});
 
-        // Pre-size every shard for its expected share (uniform hash spread,
-        // +1/8 headroom) so the load never rehashes or regrows mid-stream.
-        const per_shard: u32 = @intCast(entry_count / SHARD_COUNT + entry_count / SHARD_COUNT / 8 + 16);
+        // Pre-size every shard tightly (avoids power-of-2 cliff at 100k where N/256+12.5%+16
+        // crossed 409 and doubled every shard from 512 -> 1024 slots at 38% load).
+        const per_shard: u32 = @intCast(entry_count / SHARD_COUNT + 16);
         for (&self.shards) |*shard| {
             try shard.data.ensureTotalCapacity(self.allocator, per_shard);
         }
@@ -2664,12 +2819,11 @@ pub const Store = struct {
         const entries = try self.snapshot_arena.allocator().alloc(Entry, @intCast(entry_count));
 
         var at: usize = HEADER_LEN;
+        var loaded_live: usize = 0;
         for (entries, 0..) |*entry, i| {
             if (i > 0 and i % 500_000 == 0) {
                 std.log.info("Snapshot load progress: {d}/{d} entries loaded...", .{ i, entry_count });
             }
-            // Fixed-size entry header: key_len u32 | value_len u32 | flags u8
-            // | timestamp u64.
             if (bytes.len - at < 17) {
                 return error.Corruption;
             }
@@ -2699,25 +2853,25 @@ pub const Store = struct {
                 .flags = flags,
             };
 
-            const si = shardIndex(entry.key);
+            const kh = keyHash(entry.key);
+            const si = shardIndexFromHash(kh);
             const shard = &self.shards[si];
-            const kh = std.hash_map.hashString(entry.key);
             try shard.data.ensureUnusedCapacity(self.allocator, 1);
-            const gop = shard.data.getOrPutAssumeCapacityAdapted(entry.key, PrehashedStringCtx{ .h = kh });
+            const gop = shard.data.getOrPutAssumeCapacityAdapted(entry.key, EntryKeyAdapter{ .h = kh });
             if (gop.found_existing) {
-                const old_entry = gop.value_ptr.*;
-                gop.key_ptr.* = entry.key;
-                gop.value_ptr.* = entry;
+                const old_entry = gop.key_ptr.*;
+                gop.key_ptr.* = entry;
                 try self.ordered.finishBulkLoad();
                 self.ordered.replaceValue(entry.key, entry);
                 self.destroyEntry(old_entry);
             } else {
-                gop.key_ptr.* = entry.key;
-                gop.value_ptr.* = entry;
+                gop.key_ptr.* = entry;
+                gop.value_ptr.* = {};
                 try self.ordered.appendBulkUnlockedWithHash(entry.key, entry, kh, si);
-                _ = self.live_keys.fetchAdd(1, .monotonic);
+                loaded_live += 1;
             }
         }
+        self.live_keys.store(loaded_live, .monotonic);
         try self.ordered.finishBulkLoad();
 
         std.log.info("Snapshot load complete.", .{});

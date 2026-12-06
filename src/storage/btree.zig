@@ -138,10 +138,10 @@ pub const KeyRef = struct {
 
 pub const CollectedKeys = struct {
     refs_stack: [64]KeyRef = undefined,
-    refs_heap: std.ArrayListUnmanaged(KeyRef) = .empty,
+    refs_heap: std.ArrayList(KeyRef) = .empty,
     refs_len: usize = 0,
     bytes_stack: [4096]u8 = undefined,
-    bytes_heap: std.ArrayListUnmanaged(u8) = .empty,
+    bytes_heap: std.ArrayList(u8) = .empty,
     bytes_len: usize = 0,
     use_heap_refs: bool = false,
     use_heap_bytes: bool = false,
@@ -214,7 +214,9 @@ pub const CollectedKeys = struct {
 
 /// Generic radix-partitioned (first-byte) ordered B+Tree storing `Value` per key.
 pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) type {
-    const LeafKey = if (borrow_long_leaf_keys) BorrowedKeyBytes else OwnedKeyBytes;
+    const Entry = core.types.Entry;
+    const compact_entry = borrow_long_leaf_keys and (Value == *Entry);
+    const LeafKey = if (compact_entry) void else if (borrow_long_leaf_keys) BorrowedKeyBytes else OwnedKeyBytes;
 
     return struct {
         const Self = @This();
@@ -234,7 +236,102 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
             subtree_count: u32,
         };
 
-        pub const LeafNode = struct {
+        pub const LeafNode = if (compact_entry) struct {
+            hdr: NodeHeader,
+            prev: ?*LeafNode = null,
+            next: ?*LeafNode = null,
+            values: [LEAF_CAP]Value = undefined,
+            shards: [LEAF_CAP]u8 = undefined,
+
+            inline fn asHeader(self: *LeafNode) *NodeHeader {
+                return &self.hdr;
+            }
+
+            pub inline fn slotKey(self: *const LeafNode, idx: usize) []const u8 {
+                return self.values[idx].key;
+            }
+
+            pub inline fn slotValue(self: *const LeafNode, idx: usize) Value {
+                return self.values[idx];
+            }
+
+            pub inline fn slotShard(self: *const LeafNode, idx: usize) u8 {
+                return self.shards[idx];
+            }
+
+            pub inline fn slotHash(self: *const LeafNode, idx: usize) u64 {
+                return std.hash.Wyhash.hash(0, self.values[idx].key);
+            }
+
+            inline fn slotPrefix8(self: *const LeafNode, idx: usize) u64 {
+                return loadPrefix8(self.values[idx].key);
+            }
+
+            inline fn deinitSlots(_: *LeafNode, _: std.mem.Allocator) void {}
+
+            inline fn deinitSlot(_: *LeafNode, _: usize, _: std.mem.Allocator) void {}
+
+            inline fn setSlot(self: *LeafNode, idx: usize, _: u64, _: LeafKey, value: Value, _: u64, shard_idx: u8) void {
+                self.values[idx] = value;
+                self.shards[idx] = shard_idx;
+            }
+
+            inline fn replaceSlotValue(self: *LeafNode, idx: usize, _: []const u8, value: Value) void {
+                self.values[idx] = value;
+            }
+
+            inline fn shiftRight(self: *LeafNode, idx: usize, cnt: usize) void {
+                std.mem.copyBackwards(Value, self.values[idx + 1 .. cnt + 1], self.values[idx..cnt]);
+                std.mem.copyBackwards(u8, self.shards[idx + 1 .. cnt + 1], self.shards[idx..cnt]);
+            }
+
+            inline fn shiftLeft(self: *LeafNode, idx: usize, cnt: usize) void {
+                std.mem.copyForwards(Value, self.values[idx .. cnt - 1], self.values[idx + 1 .. cnt]);
+                std.mem.copyForwards(u8, self.shards[idx .. cnt - 1], self.shards[idx + 1 .. cnt]);
+            }
+
+            fn findLowerBound(self: *const LeafNode, _: u64, key: []const u8) usize {
+                var lo: usize = 0;
+                var hi: usize = self.hdr.count;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (std.mem.order(u8, self.values[mid].key, key) == .lt) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                return lo;
+            }
+
+            fn findPrefixLowerBound(self: *const LeafNode, prefix: []const u8) usize {
+                var lo: usize = 0;
+                var hi: usize = self.hdr.count;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (prefixCompare(self.values[mid].key, prefix) == .lt) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                return lo;
+            }
+
+            fn findPrefixUpperBound(self: *const LeafNode, prefix: []const u8) usize {
+                var lo: usize = 0;
+                var hi: usize = self.hdr.count;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (prefixCompare(self.values[mid].key, prefix) != .gt) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                return lo;
+            }
+        } else struct {
             hdr: NodeHeader,
             prev: ?*LeafNode = null,
             next: ?*LeafNode = null,
@@ -243,6 +340,58 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
 
             inline fn asHeader(self: *LeafNode) *NodeHeader {
                 return &self.hdr;
+            }
+
+            pub inline fn slotKey(self: *const LeafNode, idx: usize) []const u8 {
+                return self.slots[idx].key.slice();
+            }
+
+            pub inline fn slotValue(self: *const LeafNode, idx: usize) Value {
+                return self.slots[idx].value;
+            }
+
+            pub inline fn slotShard(self: *const LeafNode, idx: usize) u8 {
+                return self.slots[idx].shard_idx;
+            }
+
+            pub inline fn slotHash(self: *const LeafNode, idx: usize) u64 {
+                return self.slots[idx].key_hash;
+            }
+
+            inline fn slotPrefix8(self: *const LeafNode, idx: usize) u64 {
+                return self.prefix8[idx];
+            }
+
+            inline fn deinitSlots(self: *LeafNode, allocator: std.mem.Allocator) void {
+                for (self.slots[0..self.hdr.count]) |*s| s.key.deinit(allocator);
+            }
+
+            inline fn deinitSlot(self: *LeafNode, idx: usize, allocator: std.mem.Allocator) void {
+                self.slots[idx].key.deinit(allocator);
+            }
+
+            inline fn setSlot(self: *LeafNode, idx: usize, p8: u64, kb: LeafKey, value: Value, key_hash: u64, shard_idx: u8) void {
+                self.prefix8[idx] = p8;
+                self.slots[idx] = .{ .key = kb, .value = value, .key_hash = key_hash, .shard_idx = shard_idx };
+            }
+
+            inline fn replaceSlotValue(self: *LeafNode, idx: usize, key: []const u8, value: Value) void {
+                self.slots[idx].value = value;
+                if (comptime borrow_long_leaf_keys) {
+                    if (key.len > INLINE_KEY_CAP) {
+                        self.slots[idx].key.storage.borrowed_ptr = key.ptr;
+                    }
+                }
+            }
+
+            inline fn shiftRight(self: *LeafNode, idx: usize, cnt: usize) void {
+                std.mem.copyBackwards(u64, self.prefix8[idx + 1 .. cnt + 1], self.prefix8[idx..cnt]);
+                std.mem.copyBackwards(LeafSlot, self.slots[idx + 1 .. cnt + 1], self.slots[idx..cnt]);
+            }
+
+            inline fn shiftLeft(self: *LeafNode, idx: usize, cnt: usize) void {
+                std.mem.copyForwards(u64, self.prefix8[idx .. cnt - 1], self.prefix8[idx + 1 .. cnt]);
+                std.mem.copyForwards(LeafSlot, self.slots[idx .. cnt - 1], self.slots[idx + 1 .. cnt]);
             }
 
             fn findLowerBound(self: *const LeafNode, p8: u64, key: []const u8) usize {
@@ -294,6 +443,16 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 return lo;
             }
         };
+
+        inline fn makeLeafKey(allocator: std.mem.Allocator, key: []const u8) !LeafKey {
+            if (comptime compact_entry) return {};
+            return LeafKey.init(allocator, key);
+        }
+
+        inline fn freeLeafKey(kb: *const LeafKey, allocator: std.mem.Allocator) void {
+            if (comptime compact_entry) return;
+            kb.deinit(allocator);
+        }
 
         const InternalNode = struct {
             hdr: NodeHeader,
@@ -394,7 +553,7 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                     var leaf = self.first_leaf;
                     while (leaf) |lf| {
                         const next = lf.next;
-                        for (lf.slots[0..lf.hdr.count]) |*s| s.key.deinit(allocator);
+                        lf.deinitSlots(allocator);
                         allocator.destroy(lf);
                         leaf = next;
                     }
@@ -412,7 +571,7 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 switch (hdr.kind) {
                     .leaf => {
                         const leaf = asLeaf(hdr);
-                        for (leaf.slots[0..leaf.hdr.count]) |*s| s.key.deinit(allocator);
+                        leaf.deinitSlots(allocator);
                         allocator.destroy(leaf);
                     },
                     .internal => {
@@ -441,10 +600,9 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 if (self.last_leaf == null) {
                     const leaf = try allocator.create(LeafNode);
                     errdefer allocator.destroy(leaf);
-                    const kb = try LeafKey.init(allocator, key);
+                    const kb = try makeLeafKey(allocator, key);
                     leaf.* = .{ .hdr = .{ .kind = .leaf, .count = 1, .subtree_count = 1 } };
-                    leaf.prefix8[0] = p8;
-                    leaf.slots[0] = .{ .key = kb, .value = value, .key_hash = key_hash, .shard_idx = shard_idx };
+                    leaf.setSlot(0, p8, kb, value, key_hash, shard_idx);
                     self.root = leaf.asHeader();
                     self.first_leaf = leaf;
                     self.last_leaf = leaf;
@@ -459,19 +617,18 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
 
                 const tail = self.last_leaf.?;
                 const last_i = tail.hdr.count - 1;
-                if (cmpKeyWithPrefix(tail.prefix8[last_i], tail.slots[last_i].key.slice(), p8, key) != .lt) {
+                if (cmpKeyWithPrefix(tail.slotPrefix8(last_i), tail.slotKey(last_i), p8, key) != .lt) {
                     // Out-of-order or duplicate key in snapshot: finalize chain and use normal insert.
                     try self.finishBulkUnlocked(allocator);
                     return self.insertLocked(allocator, key, value, key_hash, shard_idx);
                 }
 
-                const kb = try LeafKey.init(allocator, key);
-                errdefer kb.deinit(allocator);
+                const kb = try makeLeafKey(allocator, key);
+                errdefer freeLeafKey(&kb, allocator);
 
                 if (tail.hdr.count < LEAF_CAP) {
                     const idx = tail.hdr.count;
-                    tail.prefix8[idx] = p8;
-                    tail.slots[idx] = .{ .key = kb, .value = value, .key_hash = key_hash, .shard_idx = shard_idx };
+                    tail.setSlot(idx, p8, kb, value, key_hash, shard_idx);
                     tail.hdr.count += 1;
                     tail.hdr.subtree_count += 1;
                     self.len += 1;
@@ -484,8 +641,7 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                     .prev = tail,
                     .next = null,
                 };
-                next_leaf.prefix8[0] = p8;
-                next_leaf.slots[0] = .{ .key = kb, .value = value, .key_hash = key_hash, .shard_idx = shard_idx };
+                next_leaf.setSlot(0, p8, kb, value, key_hash, shard_idx);
                 tail.next = next_leaf;
                 self.last_leaf = next_leaf;
                 self.len += 1;
@@ -509,17 +665,17 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                     min_p8: u64,
                     min_key: []const u8,
                 };
-                var cur_level: std.ArrayListUnmanaged(LevelItem) = .empty;
+                var cur_level: std.ArrayList(LevelItem) = .empty;
                 defer cur_level.deinit(allocator);
-                var next_level: std.ArrayListUnmanaged(LevelItem) = .empty;
+                var next_level: std.ArrayList(LevelItem) = .empty;
                 defer next_level.deinit(allocator);
 
                 var lf: ?*LeafNode = first;
                 while (lf) |leaf| {
                     try cur_level.append(allocator, .{
                         .hdr = leaf.asHeader(),
-                        .min_p8 = leaf.prefix8[0],
-                        .min_key = leaf.slots[0].key.slice(),
+                        .min_p8 = leaf.slotPrefix8(0),
+                        .min_key = leaf.slotKey(0),
                     });
                     lf = leaf.next;
                 }
@@ -558,7 +714,7 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                         });
                         i += take;
                     }
-                    std.mem.swap(std.ArrayListUnmanaged(LevelItem), &cur_level, &next_level);
+                    std.mem.swap(std.ArrayList(LevelItem), &cur_level, &next_level);
                 }
 
                 self.root = cur_level.items[0].hdr;
@@ -577,12 +733,11 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 if (self.root == null) {
                     const leaf = try allocator.create(LeafNode);
                     errdefer allocator.destroy(leaf);
-                    const kb = try LeafKey.init(allocator, key);
+                    const kb = try makeLeafKey(allocator, key);
                     leaf.* = .{
                         .hdr = .{ .kind = .leaf, .count = 1, .subtree_count = 1 },
                     };
-                    leaf.prefix8[0] = p8;
-                    leaf.slots[0] = .{ .key = kb, .value = value, .key_hash = key_hash, .shard_idx = shard_idx };
+                    leaf.setSlot(0, p8, kb, value, key_hash, shard_idx);
                     self.root = leaf.asHeader();
                     self.first_leaf = leaf;
                     self.last_leaf = leaf;
@@ -594,11 +749,10 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 if (self.last_leaf) |tail| {
                     if (self.root.? == tail.asHeader() and tail.hdr.count < LEAF_CAP) {
                         const last_i = tail.hdr.count - 1;
-                        if (cmpKeyWithPrefix(tail.prefix8[last_i], tail.slots[last_i].key.slice(), p8, key) == .lt) {
-                            const kb = try LeafKey.init(allocator, key);
+                        if (cmpKeyWithPrefix(tail.slotPrefix8(last_i), tail.slotKey(last_i), p8, key) == .lt) {
+                            const kb = try makeLeafKey(allocator, key);
                             const idx = tail.hdr.count;
-                            tail.prefix8[idx] = p8;
-                            tail.slots[idx] = .{ .key = kb, .value = value, .key_hash = key_hash, .shard_idx = shard_idx };
+                            tail.setSlot(idx, p8, kb, value, key_hash, shard_idx);
                             tail.hdr.count += 1;
                             tail.hdr.subtree_count += 1;
                             self.len += 1;
@@ -625,26 +779,19 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 const leaf = asLeaf(cur);
                 const idx = leaf.findLowerBound(p8, key);
                 const cnt: usize = leaf.hdr.count;
-                if (idx < cnt and leaf.prefix8[idx] == p8 and std.mem.eql(u8, leaf.slots[idx].key.slice(), key)) {
-                    leaf.slots[idx].value = value;
-                    if (comptime borrow_long_leaf_keys) {
-                        if (key.len > INLINE_KEY_CAP) {
-                            leaf.slots[idx].key.storage.borrowed_ptr = key.ptr;
-                        }
-                    }
+                if (idx < cnt and std.mem.eql(u8, leaf.slotKey(idx), key)) {
+                    leaf.replaceSlotValue(idx, key, value);
                     return;
                 }
 
-                const kb = try LeafKey.init(allocator, key);
-                errdefer kb.deinit(allocator);
+                const kb = try makeLeafKey(allocator, key);
+                errdefer freeLeafKey(&kb, allocator);
 
                 if (cnt < LEAF_CAP) {
                     if (idx < cnt) {
-                        std.mem.copyBackwards(u64, leaf.prefix8[idx + 1 .. cnt + 1], leaf.prefix8[idx..cnt]);
-                        std.mem.copyBackwards(LeafSlot, leaf.slots[idx + 1 .. cnt + 1], leaf.slots[idx..cnt]);
+                        leaf.shiftRight(idx, cnt);
                     }
-                    leaf.prefix8[idx] = p8;
-                    leaf.slots[idx] = .{ .key = kb, .value = value, .key_hash = key_hash, .shard_idx = shard_idx };
+                    leaf.setSlot(idx, p8, kb, value, key_hash, shard_idx);
                     leaf.hdr.count += 1;
                     leaf.hdr.subtree_count += 1;
                     for (path[0..depth]) |pe| pe.node.hdr.subtree_count += 1;
@@ -658,21 +805,40 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 while (n_split < depth and path[depth - 1 - n_split].node.hdr.count == INTERNAL_CAP) n_split += 1;
                 const n_internal: usize = n_split + @intFromBool(n_split == depth);
 
-                var tmp_lp8: [LEAF_CAP + 1]u64 = undefined;
-                var tmp_slots: [LEAF_CAP + 1]LeafSlot = undefined;
-                @memcpy(tmp_lp8[0..idx], leaf.prefix8[0..idx]);
-                @memcpy(tmp_slots[0..idx], leaf.slots[0..idx]);
-                tmp_lp8[idx] = p8;
-                tmp_slots[idx] = .{ .key = kb, .value = value, .key_hash = key_hash, .shard_idx = shard_idx };
-                @memcpy(tmp_lp8[idx + 1 .. LEAF_CAP + 1], leaf.prefix8[idx..LEAF_CAP]);
-                @memcpy(tmp_slots[idx + 1 .. LEAF_CAP + 1], leaf.slots[idx..LEAF_CAP]);
-
                 const left_n: usize = if (idx == LEAF_CAP) (LEAF_CAP * 3) / 4 else (LEAF_CAP + 1) / 2;
                 const right_n: usize = (LEAF_CAP + 1) - left_n;
 
                 const right_leaf = try allocator.create(LeafNode);
                 errdefer allocator.destroy(right_leaf);
-                const leaf_sep_key = try OwnedKeyBytes.init(allocator, tmp_slots[left_n].key.slice());
+
+                var tmp_vals: if (compact_entry) [LEAF_CAP + 1]Value else void = undefined;
+                var tmp_shards: if (compact_entry) [LEAF_CAP + 1]u8 else void = undefined;
+                var tmp_lp8: if (compact_entry) void else [LEAF_CAP + 1]u64 = undefined;
+                var tmp_slots: if (compact_entry) void else [LEAF_CAP + 1]LeafSlot = undefined;
+                var sep_slice: []const u8 = undefined;
+                var sep_p8_val: u64 = undefined;
+
+                if (comptime compact_entry) {
+                    @memcpy(tmp_vals[0..idx], leaf.values[0..idx]);
+                    @memcpy(tmp_shards[0..idx], leaf.shards[0..idx]);
+                    tmp_vals[idx] = value;
+                    tmp_shards[idx] = shard_idx;
+                    @memcpy(tmp_vals[idx + 1 .. LEAF_CAP + 1], leaf.values[idx..LEAF_CAP]);
+                    @memcpy(tmp_shards[idx + 1 .. LEAF_CAP + 1], leaf.shards[idx..LEAF_CAP]);
+                    sep_slice = tmp_vals[left_n].key;
+                    sep_p8_val = loadPrefix8(sep_slice);
+                } else {
+                    @memcpy(tmp_lp8[0..idx], leaf.prefix8[0..idx]);
+                    @memcpy(tmp_slots[0..idx], leaf.slots[0..idx]);
+                    tmp_lp8[idx] = p8;
+                    tmp_slots[idx] = .{ .key = kb, .value = value, .key_hash = key_hash, .shard_idx = shard_idx };
+                    @memcpy(tmp_lp8[idx + 1 .. LEAF_CAP + 1], leaf.prefix8[idx..LEAF_CAP]);
+                    @memcpy(tmp_slots[idx + 1 .. LEAF_CAP + 1], leaf.slots[idx..LEAF_CAP]);
+                    sep_slice = tmp_slots[left_n].key.slice();
+                    sep_p8_val = tmp_lp8[left_n];
+                }
+
+                const leaf_sep_key = try OwnedKeyBytes.init(allocator, sep_slice);
                 errdefer leaf_sep_key.deinit(allocator);
                 var new_internals: [MAX_DEPTH + 1]*InternalNode = undefined;
                 var n_alloc: usize = 0;
@@ -682,18 +848,24 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 }
 
                 // ── Infallible from here on ──────────────────────────────────────
-                @memcpy(leaf.prefix8[0..left_n], tmp_lp8[0..left_n]);
-                @memcpy(leaf.slots[0..left_n], tmp_slots[0..left_n]);
                 leaf.hdr.count = @intCast(left_n);
                 leaf.hdr.subtree_count = @intCast(left_n);
-
                 right_leaf.* = .{
                     .hdr = .{ .kind = .leaf, .count = @intCast(right_n), .subtree_count = @intCast(right_n) },
                     .prev = leaf,
                     .next = leaf.next,
                 };
-                @memcpy(right_leaf.prefix8[0..right_n], tmp_lp8[left_n .. LEAF_CAP + 1]);
-                @memcpy(right_leaf.slots[0..right_n], tmp_slots[left_n .. LEAF_CAP + 1]);
+                if (comptime compact_entry) {
+                    @memcpy(leaf.values[0..left_n], tmp_vals[0..left_n]);
+                    @memcpy(leaf.shards[0..left_n], tmp_shards[0..left_n]);
+                    @memcpy(right_leaf.values[0..right_n], tmp_vals[left_n .. LEAF_CAP + 1]);
+                    @memcpy(right_leaf.shards[0..right_n], tmp_shards[left_n .. LEAF_CAP + 1]);
+                } else {
+                    @memcpy(leaf.prefix8[0..left_n], tmp_lp8[0..left_n]);
+                    @memcpy(leaf.slots[0..left_n], tmp_slots[0..left_n]);
+                    @memcpy(right_leaf.prefix8[0..right_n], tmp_lp8[left_n .. LEAF_CAP + 1]);
+                    @memcpy(right_leaf.slots[0..right_n], tmp_slots[left_n .. LEAF_CAP + 1]);
+                }
 
                 if (leaf.next) |old_next| {
                     old_next.prev = right_leaf;
@@ -703,7 +875,7 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 leaf.next = right_leaf;
 
                 // Pending split to hand to the parent level.
-                var sp_p8: u64 = tmp_lp8[left_n];
+                var sp_p8: u64 = sep_p8_val;
                 var sp_key: OwnedKeyBytes = leaf_sep_key;
                 var sp_right: *NodeHeader = right_leaf.asHeader();
                 var pending = true;
@@ -795,6 +967,7 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
             }
 
             pub fn replaceValueLocked(self: *BucketTree, allocator: std.mem.Allocator, key: []const u8, value: Value) void {
+                _ = allocator;
                 var cur = self.root orelse return;
                 const p8 = loadPrefix8(key);
                 while (cur.kind == .internal) {
@@ -803,16 +976,8 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 }
                 const leaf = asLeaf(cur);
                 const idx = leaf.findLowerBound(p8, key);
-                if (idx < leaf.hdr.count and leaf.prefix8[idx] == p8 and std.mem.eql(u8, leaf.slots[idx].key.slice(), key)) {
-                    leaf.slots[idx].value = value;
-                    if (comptime borrow_long_leaf_keys) {
-                        // Refresh borrowed pointer so freeing the replaced Entry cannot dangle.
-                        if (key.len > INLINE_KEY_CAP) {
-                            leaf.slots[idx].key.storage.borrowed_ptr = key.ptr;
-                        }
-                    } else {
-                        _ = allocator;
-                    }
+                if (idx < leaf.hdr.count and std.mem.eql(u8, leaf.slotKey(idx), key)) {
+                    leaf.replaceSlotValue(idx, key, value);
                 }
             }
 
@@ -861,13 +1026,12 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                         const leaf = asLeaf(hdr);
                         const idx = leaf.findLowerBound(p8, key);
                         const cnt: usize = leaf.hdr.count;
-                        if (idx >= cnt or leaf.prefix8[idx] != p8 or !std.mem.eql(u8, leaf.slots[idx].key.slice(), key)) {
+                        if (idx >= cnt or !std.mem.eql(u8, leaf.slotKey(idx), key)) {
                             return false;
                         }
-                        leaf.slots[idx].key.deinit(allocator);
+                        leaf.deinitSlot(idx, allocator);
                         if (idx + 1 < cnt) {
-                            std.mem.copyForwards(u64, leaf.prefix8[idx .. cnt - 1], leaf.prefix8[idx + 1 .. cnt]);
-                            std.mem.copyForwards(LeafSlot, leaf.slots[idx .. cnt - 1], leaf.slots[idx + 1 .. cnt]);
+                            leaf.shiftLeft(idx, cnt);
                         }
                         leaf.hdr.count -= 1;
                         leaf.hdr.subtree_count -= 1;
@@ -925,14 +1089,14 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                         }
                         var leaf = asLeaf(cur);
                         var idx = leaf.findLowerBound(cp8, cursor);
-                        if (idx < leaf.hdr.count and leaf.prefix8[idx] == cp8 and std.mem.eql(u8, leaf.slots[idx].key.slice(), cursor)) {
+                        if (idx < leaf.hdr.count and std.mem.eql(u8, leaf.slotKey(idx), cursor)) {
                             idx += 1;
                         }
                         while (idx >= leaf.hdr.count) {
                             leaf = leaf.next orelse return null;
                             idx = 0;
                         }
-                        if (prefix.len > 0 and !std.mem.startsWith(u8, leaf.slots[idx].key.slice(), prefix)) return null;
+                        if (prefix.len > 0 and !std.mem.startsWith(u8, leaf.slotKey(idx), prefix)) return null;
                         return .{ .leaf = leaf, .idx = idx };
                     }
                 }
@@ -953,7 +1117,7 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                     leaf = leaf.next orelse return null;
                     idx = 0;
                 }
-                if (!std.mem.startsWith(u8, leaf.slots[idx].key.slice(), prefix)) return null;
+                if (!std.mem.startsWith(u8, leaf.slotKey(idx), prefix)) return null;
                 return .{ .leaf = leaf, .idx = idx };
             }
 
@@ -982,10 +1146,10 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                         }
                         idx = leaf.hdr.count - 1;
                     }
-                    if (!std.mem.startsWith(u8, leaf.slots[idx].key.slice(), prefix)) return null;
+                    if (!std.mem.startsWith(u8, leaf.slotKey(idx), prefix)) return null;
                 }
                 if (after) |cursor| {
-                    if (std.mem.order(u8, leaf.slots[idx].key.slice(), cursor) != .gt) return null;
+                    if (std.mem.order(u8, leaf.slotKey(idx), cursor) != .gt) return null;
                 }
                 return .{ .leaf = leaf, .idx = idx };
             }
@@ -1256,10 +1420,9 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
             var taken: usize = 0;
             while (leaf) |lf| {
                 while (idx < lf.hdr.count) : (idx += 1) {
-                    const slot = &lf.slots[idx];
-                    const k = slot.key.slice();
+                    const k = lf.slotKey(idx);
                     if (prefix.len > 0 and !std.mem.startsWith(u8, k, prefix)) return;
-                    try out.append(allocator, k, slot.key_hash, slot.shard_idx);
+                    try out.append(allocator, k, lf.slotHash(idx), lf.slotShard(idx));
                     taken += 1;
                     if (limit > 0 and taken >= limit) return;
                 }
@@ -1282,13 +1445,12 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
             var taken: usize = 0;
             while (leaf) |lf| {
                 while (true) {
-                    const slot = &lf.slots[idx];
-                    const k = slot.key.slice();
+                    const k = lf.slotKey(idx);
                     if (prefix.len > 0 and !std.mem.startsWith(u8, k, prefix)) return;
                     if (after) |cursor| {
                         if (std.mem.order(u8, k, cursor) != .gt) return;
                     }
-                    try out.append(allocator, k, slot.key_hash, slot.shard_idx);
+                    try out.append(allocator, k, lf.slotHash(idx), lf.slotShard(idx));
                     taken += 1;
                     if (limit > 0 and taken >= limit) return;
                     if (idx == 0) break;
@@ -1321,8 +1483,8 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 defer b.lock.unlockShared();
                 var leaf = b.first_leaf;
                 while (leaf) |lf| {
-                    for (lf.slots[0..lf.hdr.count]) |*s| {
-                        try cb(ctx, s.value);
+                    for (0..lf.hdr.count) |i| {
+                        try cb(ctx, lf.slotValue(i));
                     }
                     leaf = lf.next;
                 }

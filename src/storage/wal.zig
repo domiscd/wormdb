@@ -74,20 +74,32 @@ pub const Wal = struct {
     /// Number of independent WAL byte-ring lanes (power of two).
     pub const WAL_LANES: usize = 32;
     pub const WAL_LANE_MASK: usize = WAL_LANES - 1;
-    /// Per-lane byte-ring capacity (power of two): 256 KiB * 32 = 8 MiB total, allocated lazily
-    /// only when `startBackground()` starts the writer thread.
-    pub const LANE_RING_CAP: usize = 256 * 1024;
+    /// Per-lane byte-ring capacity (power of two): 64 KiB per lane, allocated lazily
+    /// on first write to that lane so read-only / reopened servers allocate 0 bytes.
+    pub const LANE_RING_CAP: usize = 64 * 1024;
     const LANE_RING_MASK: usize = LANE_RING_CAP - 1;
-    /// Records up to 64 KiB copy directly into the lane byte-ring with zero heap allocation.
+    /// Records up to 32 KiB copy directly into the lane byte-ring with zero heap allocation.
     /// Rare larger records (up to 16 MiB) drain the lane ring first and hand off via `large_pending`
     /// to preserve strict per-lane FIFO ordering.
-    pub const LANE_MAX_INLINE: usize = 64 * 1024;
+    pub const LANE_MAX_INLINE: usize = 32 * 1024;
     const WRITER_STAGE_CAP: usize = 256 * 1024;
     /// Lock-free attempts at a consistent lane cut before producers are frozen for one scan.
     const CUT_RETRIES: usize = 8;
     const BATCH_MARKER_PAYLOAD: usize = 8;
     /// On-disk size of a `batch_begin` / `batch_commit` marker record.
     pub const BATCH_MARKER_LEN: usize = @sizeOf(RecordHeader) + BATCH_MARKER_PAYLOAD;
+
+    threadlocal var tls_wal_ptr: usize = 0;
+    threadlocal var tls_wal_lanes: u32 = 0;
+
+    inline fn recordTouchedLane(self: *const Wal, lane_idx: usize) void {
+        const ptr = @intFromPtr(self);
+        if (tls_wal_ptr != ptr) {
+            tls_wal_ptr = ptr;
+            tls_wal_lanes = 0;
+        }
+        tls_wal_lanes |= (@as(u32, 1) << @intCast(lane_idx));
+    }
 
     const WalLane = struct {
         /// Leaf mutex serializing multi-producer writes onto this lane.
@@ -192,12 +204,9 @@ pub const Wal = struct {
             }
         }
 
+        // Leave lane rings unallocated until a producer first writes to each lane
+        // (saves up to 8 MiB of committed RAM on reopened / read-only servers).
         for (&self.lanes) |*lane| {
-            if (lane.ring.len == 0) {
-                lane.ring = try self.allocator.alloc(u8, LANE_RING_CAP);
-                var p: usize = 0;
-                while (p < lane.ring.len) : (p += 4096) lane.ring[p] = 0;
-            }
             lane.head.store(0, .monotonic);
             lane.tail.store(0, .monotonic);
             lane.cached_head = 0;
@@ -269,30 +278,49 @@ pub const Wal = struct {
     /// this fsyncs the file. Direct-mode callers serialize it like any other file access
     /// (`Store.wal_enqueue_mutex`).
     pub fn flush(self: *Wal) !void {
+        const ptr = @intFromPtr(self);
+        const mask: u32 = if (tls_wal_ptr == ptr and tls_wal_lanes != 0) blk: {
+            const m = tls_wal_lanes;
+            tls_wal_lanes = 0;
+            break :blk m;
+        } else 0xFFFF_FFFF;
+        return self.flushMask(mask);
+    }
+
+    pub fn flushAll(self: *Wal) !void {
+        if (tls_wal_ptr == @intFromPtr(self)) tls_wal_lanes = 0;
+        return self.flushMask(0xFFFF_FFFF);
+    }
+
+    fn flushMask(self: *Wal, lane_mask: u32) !void {
         if (!self.writer_started) {
             if (self.sync_failed) return error.WalNeedsRecovery;
             if (!self.sync_writes) try compat.File.sync(self.file);
             return;
         }
 
-        // The caller's commits have returned, so each lane's position as of now is at or past
-        // everything the caller wrote there.
+        // Capture only the lanes touched by this caller (or all 32 when mask is all-ones)
+        // so unrelated concurrent threads on other lanes never demote this caller to a second fsync.
         var mine: Mark = undefined;
-        for (&self.lanes, 0..) |*lane, i| {
+        var m = lane_mask;
+        while (m != 0) {
+            const i: usize = @ctz(m);
+            m &= m - 1;
+            const lane = &self.lanes[i];
             mine.tails[i] = lane.tail.load(.acquire);
             mine.larges[i] = lane.large_published.load(.acquire);
         }
 
-        if (!self.settledThrough(&mine)) {
+        if (!self.settledThroughMask(&mine, lane_mask)) {
             _ = self.flush_waiters.fetchAdd(1, .seq_cst);
             defer _ = self.flush_waiters.fetchSub(1, .seq_cst);
             while (true) {
                 // Dekker handshake with `settleLanes`: it stores the settled marks, then reads
                 // `flush_waiters`; this side has published `flush_waiters`, then reads the marks.
                 const seen = self.settled_futex.load(.seq_cst);
-                if (self.settledThrough(&mine)) break;
+                if (self.settledThroughMask(&mine, lane_mask)) break;
                 if (self.writer_done.load(.seq_cst)) {
-                    if (self.settledThrough(&mine)) break;
+                    if (self.settledThroughMask(&mine, lane_mask)) break;
                     return error.WalNeedsRecovery;
                 }
                 // An oversized record is counted just after it becomes visible, so the batch
@@ -310,8 +338,12 @@ pub const Wal = struct {
         larges: [WAL_LANES]usize,
     };
 
-    fn settledThrough(self: *Wal, mark: *const Mark) bool {
-        for (&self.lanes, 0..) |*lane, i| {
+    fn settledThroughMask(self: *Wal, mark: *const Mark, lane_mask: u32) bool {
+        var m = lane_mask;
+        while (m != 0) {
+            const i: usize = @ctz(m);
+            m &= m - 1;
+            const lane = &self.lanes[i];
             if (behind(lane.settled_tail.load(.seq_cst), mark.tails[i])) return false;
             if (behind(lane.settled_large.load(.seq_cst), mark.larges[i])) return false;
         }
@@ -329,7 +361,7 @@ pub const Wal = struct {
     /// Background writer only; pairs with `dropPrefix`.
     pub fn flushedLen(self: *Wal) !usize {
         if (!self.writer_started) return error.NoBackgroundWriter;
-        try self.flush();
+        try self.flushAll();
         return self.batch_end.load(.seq_cst);
     }
 
@@ -373,13 +405,15 @@ pub const Wal = struct {
     pub fn commitRecordBytesForLane(self: *Wal, lane_key: usize, record: []const u8) !void {
         if (self.writer_started) {
             if (self.writer_failed.load(.acquire)) return error.WalNeedsRecovery;
-            const lane = &self.lanes[lane_key & WAL_LANE_MASK];
+            const lane_idx = lane_key & WAL_LANE_MASK;
+            const lane = &self.lanes[lane_idx];
             if (record.len <= LANE_MAX_INLINE) {
-                self.enqueueInlineBlocking(lane, record);
+                try self.enqueueInlineBlocking(lane, record);
             } else {
                 const owned = try self.allocator.dupe(u8, record);
                 self.enqueueLargeBlocking(lane, owned);
             }
+            self.recordTouchedLane(lane_idx);
         } else {
             try self.writeDirect(record);
         }
@@ -392,12 +426,13 @@ pub const Wal = struct {
             if (self.writer_failed.load(.acquire)) return error.WalNeedsRecovery;
             const lane = &self.lanes[0];
             if (record.len <= LANE_MAX_INLINE) {
-                self.enqueueInlineBlocking(lane, record);
+                try self.enqueueInlineBlocking(lane, record);
                 self.allocator.free(record);
             } else {
                 // Hand ownership straight to consumer without a redundant copy.
                 self.enqueueLargeBlocking(lane, record);
             }
+            self.recordTouchedLane(0);
         } else {
             try self.writeDirect(record);
             self.allocator.free(record);
@@ -672,8 +707,14 @@ pub const Wal = struct {
 
     /// Producer enqueue for inline (`<= LANE_MAX_INLINE`) records into a sharded byte-ring.
     /// Releases `lane.mutex` before parking on full ring / pending oversized record.
-    fn enqueueInlineBlocking(self: *Wal, lane: *WalLane, record: []const u8) void {
+    fn enqueueInlineBlocking(self: *Wal, lane: *WalLane, record: []const u8) !void {
         lane.mutex.lock();
+        if (lane.ring.len == 0) {
+            lane.ring = self.allocator.alloc(u8, LANE_RING_CAP) catch |err| {
+                lane.mutex.unlock();
+                return err;
+            };
+        }
         while (true) {
             if (lane.large_pending.load(.acquire) == null) {
                 const tail = lane.tail.load(.monotonic);
@@ -869,7 +910,7 @@ pub const Wal = struct {
         // Windows replaces a file only when no handle to it is open.
         compat.File.close(self.file);
         self.file_open = false;
-        compat.Dir.rename(compat.cwd(), tmp_path, self.path) catch |e| {
+        compat.Dir.renameReplace(compat.cwd(), tmp_path, self.path) catch |e| {
             // The old log is whole: go on appending to it.
             self.reopenForAppend() catch |re| self.failWriter("reopen", re);
             compat.Dir.deleteFile(compat.cwd(), tmp_path) catch {};
@@ -992,9 +1033,11 @@ pub const Wal = struct {
             self.snapshotLanes(&cut);
             var batch_bytes: u64 = 0;
             for (&self.lanes, 0..) |*lane, i| {
-                batch_bytes += cut.tails[i] -% lane.head.load(.monotonic);
-                // `large_pending_len` is written before the pointer is published.
-                if (cut.larges[i] != null) batch_bytes += lane.large_pending_len;
+                const avail = cut.tails[i] -% lane.head.load(.monotonic);
+                if (avail > 0 or cut.larges[i] != null) {
+                    batch_bytes += avail;
+                    if (cut.larges[i] != null) batch_bytes += lane.large_pending_len;
+                }
             }
 
             if (batch_bytes > 0) {
@@ -1251,18 +1294,25 @@ pub const WalIterator = struct {
     }
 
     /// Whether a valid commit marker for a `batch_bytes`-long batch sits at `offset`.
-    /// Reads at an absolute position, then restores the sequential read position.
+    /// Fast path reads straight from `read_buf` when the marker is already buffered
+    /// (zero syscalls); otherwise seeks, reads, and restores the sequential position.
     fn commitMarkerAt(self: *WalIterator, offset: u64, batch_bytes: u64) bool {
         var raw: [Wal.BATCH_MARKER_LEN]u8 = undefined;
-        compat.File.seekTo(self.file, offset) catch return false;
-        const n = compat.File.readAll(self.file, &raw) catch 0;
-        compat.File.seekTo(self.file, self.file_read) catch {
-            // The sequential position is lost; stop rather than read from the wrong place.
-            self.read_failed = true;
-            self.done = true;
-            return false;
-        };
-        if (n < raw.len) return false;
+        const buf_start = self.file_read - self.buf_end;
+        if (offset >= buf_start and offset + raw.len <= self.file_read) {
+            const rel: usize = @intCast(offset - buf_start);
+            @memcpy(&raw, self.read_buf[rel..][0..raw.len]);
+        } else {
+            compat.File.seekTo(self.file, offset) catch return false;
+            const n = compat.File.readAll(self.file, &raw) catch 0;
+            compat.File.seekTo(self.file, self.file_read) catch {
+                // The sequential position is lost; stop rather than read from the wrong place.
+                self.read_failed = true;
+                self.done = true;
+                return false;
+            };
+            if (n < raw.len) return false;
+        }
         const header: *align(1) const Wal.RecordHeader = @ptrCast(&raw);
         const payload = raw[@sizeOf(Wal.RecordHeader)..];
         if (header.record_type != @backingInt(WalRecordType.batch_commit)) return false;
@@ -2051,7 +2101,7 @@ test "dropPrefix while producers keep committing loses and repeats none of their
 
 /// Builds raw log bytes for the batch-marker tests.
 const BatchTestLog = struct {
-    bytes: std.ArrayListUnmanaged(u8) = .empty,
+    bytes: std.ArrayList(u8) = .empty,
 
     const alloc = std.testing.allocator;
 
@@ -2103,7 +2153,7 @@ fn replayBatchTestLog(path: []const u8, finish: bool) !BatchReplay {
     var wal = try Wal.init(alloc, path, false);
     defer wal.deinit();
     var iter = wal.iterator();
-    var joined: std.ArrayListUnmanaged(u8) = .empty;
+    var joined: std.ArrayList(u8) = .empty;
     errdefer joined.deinit(alloc);
     while (try iter.next()) |rec| {
         defer iter.deinitRecord(rec);

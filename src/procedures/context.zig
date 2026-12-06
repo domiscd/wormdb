@@ -227,7 +227,8 @@ pub const Ctx = struct {
     /// no shard locks held during the cluster call — `replicateWrite` may
     /// trigger an anti-entropy `iterateAll` that locks every shard, which
     /// deadlocks against any locks held by the calling procedure.
-    fn saveAndReleaseAllHeldShards(self: *Ctx) HeldLocks {
+    inline fn saveAndReleaseAllHeldShards(self: *Ctx) HeldLocks {
+        if (self.lock_count == 0) return .{ .indices = undefined, .count = 0 };
         var held: HeldLocks = .{ .indices = undefined, .count = self.lock_count };
         @memcpy(held.indices[0..held.count], self.locked_shards[0..self.lock_count]);
 
@@ -243,7 +244,8 @@ pub const Ctx = struct {
     /// for deadlock safety against concurrent multi-shard lockers, which use
     /// ascending-order acquisition (see `lockKeys2` and the anti-entropy
     /// `iterateAll` loop). Small-n insertion sort — count is ≤ MAX_LOCKS (16).
-    fn reacquireAllHeldShards(self: *Ctx, held_in: HeldLocks) void {
+    inline fn reacquireAllHeldShards(self: *Ctx, held_in: HeldLocks) void {
+        if (held_in.count == 0) return;
         var held = held_in;
         // Skip sort when count <= 1 — `for (1..0)` underflows on count==0,
         // which happens when a procedure uses deleteDurable with no prior
@@ -343,6 +345,22 @@ pub const Ctx = struct {
                 std.log.warn("procedure replication failed: {s}", .{@errorName(e)});
             };
         }
+    }
+
+    /// Like `setDurable`, and returns the stored immutable key+value slices when backed
+    /// by a store-lifetime `live_slab` so callers can borrow ids/vectors/fields zero-copy.
+    pub fn setDurableStable(self: *Ctx, key: []const u8, val: []const u8) !?Store.StableSlice {
+        const held = self.saveAndReleaseAllHeldShards();
+        defer self.reacquireAllHeldShards(held);
+
+        const stable = try self.store.setReturningStable(key, val, false);
+
+        if (self.cluster) |c| {
+            c.replicateWrite(key, val, false) catch |e| {
+                std.log.warn("procedure replication failed: {s}", .{@errorName(e)});
+            };
+        }
+        return stable;
     }
 
     /// Set a key durably as WORM (immutable once written). Replicated like
@@ -590,6 +608,7 @@ pub const Ctx = struct {
     }
 
     pub fn requireNamespace(self: *Ctx, ns: []const u8, access: NamespaceAccess) !void {
+        if (self.auth_context != .enforce) return;
         const mem_prefix = try std.fmt.allocPrint(self.allocator, "mem:{s}:", .{ns});
         defer self.allocator.free(mem_prefix);
         const vec_prefix = try std.fmt.allocPrint(self.allocator, "vec:mem:{s}:", .{ns});
@@ -860,7 +879,7 @@ test "Ctx.getInto, readWithCallback, and valueOwned avoid redundant copies and l
     try testing.expect(probe.matched);
     try testing.expect(!ctx.readWithCallback("k:missing", &probe, Probe.cb));
 
-    var list: std.ArrayListUnmanaged(u8) = .empty;
+    var list: std.ArrayList(u8) = .empty;
     try list.appendSlice(testing.allocator, "{\"ok\":true}");
     const owned = try list.toOwnedSlice(testing.allocator);
     const res = ctx.valueOwned(owned);
