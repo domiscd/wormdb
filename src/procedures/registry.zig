@@ -56,10 +56,32 @@ const Entry = domain.Entry;
 /// live in its own package/repository. Written before serving begins; read-only thereafter.
 var domain_procedures: []const Entry = &.{};
 
+const DOMAIN_TABLE_CAP: usize = 64;
+const DomainSlot = struct {
+    hash: u64 = 0,
+    entry: ?Entry = null,
+};
+var domain_table: [DOMAIN_TABLE_CAP]DomainSlot = @splat(.{});
+var domain_table_ready: bool = false;
+
 /// Register a domain package's procedures into the EXEC registry. Call at startup, before
 /// serving. Names must not collide with the built-ins or each other (composition-root concern).
 pub fn registerDomains(procs: []const Entry) void {
     domain_procedures = procs;
+    domain_table = @splat(.{});
+    if (procs.len > 0 and procs.len <= DOMAIN_TABLE_CAP / 2) {
+        for (procs) |e| {
+            const h = std.hash.Wyhash.hash(0, e.name);
+            var idx: usize = @intCast(h & (DOMAIN_TABLE_CAP - 1));
+            while (domain_table[idx].entry != null) {
+                idx = (idx + 1) & (DOMAIN_TABLE_CAP - 1);
+            }
+            domain_table[idx] = .{ .hash = h, .entry = e };
+        }
+        domain_table_ready = true;
+    } else {
+        domain_table_ready = false;
+    }
 }
 
 /// Comptime-generated procedure table.
@@ -139,14 +161,23 @@ const PROCEDURE_MAP = std.StaticStringMap(ProcedureFn).initComptime(blk: {
     break :blk kvs;
 });
 
-/// Look up a procedure by name. O(1) length-bucketed comptime lookup for built-ins.
+/// Look up a procedure by name. O(1) lookup for both registered domain procedures
+/// (checked first when present, since domain-hosted deployments call domain procedures
+/// on every request) and built-ins.
 pub fn lookup(name: []const u8) ?ProcedureFn {
-    if (PROCEDURE_MAP.get(name)) |func| return func;
-    // External domain procedures (registered at startup from package manifests).
-    for (domain_procedures) |entry| {
-        if (std.mem.eql(u8, entry.name, name)) return entry.func;
+    if (domain_table_ready) {
+        const h = std.hash.Wyhash.hash(0, name);
+        var idx: usize = @intCast(h & (DOMAIN_TABLE_CAP - 1));
+        while (domain_table[idx].entry) |e| {
+            if (domain_table[idx].hash == h and std.mem.eql(u8, e.name, name)) return e.func;
+            idx = (idx + 1) & (DOMAIN_TABLE_CAP - 1);
+        }
+    } else if (domain_procedures.len > 0) {
+        for (domain_procedures) |entry| {
+            if (std.mem.eql(u8, entry.name, name)) return entry.func;
+        }
     }
-    return null;
+    return PROCEDURE_MAP.get(name);
 }
 
 /// Return the list of registered procedure names (for STATUS/introspection).

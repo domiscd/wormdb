@@ -289,6 +289,13 @@ pub const ShardedRwLock = struct {
 /// Futex compatibility wrapper.
 /// In 0.16, std.Thread.Futex moved to std.Io.futexWait/futexWake.
 pub const Futex = struct {
+    pub fn wait(ptr: *std.atomic.Value(u32), expected: u32) void {
+        if (comptime narrow_atomics) return else {
+            const zio = io();
+            zio.futexWaitUncancelable(u32, &ptr.raw, expected);
+        }
+    }
+
     pub fn timedWait(ptr: *std.atomic.Value(u32), expected: u32, timeout_ns: anytype) void {
         // No atomic wait instruction on wasm, and in a single-threaded build there is no other
         // thread to wait for. The caller re-checks its condition.
@@ -391,6 +398,48 @@ pub const Dir = struct {
     }
 
     pub fn rename(dir: std.Io.Dir, old: []const u8, new: []const u8) !void {
+        return dir.rename(old, dir, new, io());
+    }
+
+    /// Atomic file replacement optimized for Windows (uses `MoveFileExW` with short
+    /// transient-lock retries to avoid Zig stdlib's 2-3s exponential backoff under AV
+    /// scanners and closes the handle before returning). Falls back to `rename` on POSIX.
+    pub fn renameReplace(dir: std.Io.Dir, old: []const u8, new: []const u8) !void {
+        if (comptime builtin.os.tag == .windows) {
+            const MoveFileExW = @extern(
+                *const fn ([*:0]const u16, [*:0]const u16, u32) callconv(.winapi) c_int,
+                .{ .name = "MoveFileExW", .library_name = "kernel32" },
+            );
+            const GetLastError = @extern(
+                *const fn () callconv(.winapi) u32,
+                .{ .name = "GetLastError", .library_name = "kernel32" },
+            );
+            const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+            const ERROR_ACCESS_DENIED: u32 = 5;
+            const ERROR_SHARING_VIOLATION: u32 = 32;
+            var old_w: [std.fs.max_path_bytes + 1]u16 = undefined;
+            var new_w: [std.fs.max_path_bytes + 1]u16 = undefined;
+            if (old.len <= std.fs.max_path_bytes and new.len <= std.fs.max_path_bytes) {
+                if (std.unicode.utf8ToUtf16Le(&old_w, old)) |old_len| {
+                    old_w[old_len] = 0;
+                    if (std.unicode.utf8ToUtf16Le(&new_w, new)) |new_len| {
+                        new_w[new_len] = 0;
+                        const delays_ns = [_]u64{ 1_000_000, 2_000_000, 4_000_000, 8_000_000, 16_000_000, 32_000_000, 64_000_000 };
+                        var attempt: usize = 0;
+                        while (true) : (attempt += 1) {
+                            if (MoveFileExW(@ptrCast(&old_w), @ptrCast(&new_w), MOVEFILE_REPLACE_EXISTING) != 0) return;
+                            const err = GetLastError();
+                            if ((err == ERROR_ACCESS_DENIED or err == ERROR_SHARING_VIOLATION) and attempt < delays_ns.len) {
+                                var never = std.atomic.Value(u32).init(0);
+                                Futex.timedWait(&never, 0, delays_ns[attempt]);
+                                continue;
+                            }
+                            break;
+                        }
+                    } else |_| {}
+                } else |_| {}
+            }
+        }
         return dir.rename(old, dir, new, io());
     }
 
@@ -593,6 +642,8 @@ pub const reactor = if (builtin.target.os.tag == .linux) struct {
     }
 } else struct {};
 
+pub const SocketHandle = if (builtin.os.tag == .windows) std.os.windows.HANDLE else std.posix.fd_t;
+
 /// Disable Nagle's algorithm (TCP_NODELAY) on a connected socket — critical
 /// for low-latency request/response. Best-effort: failures are ignored.
 ///
@@ -600,7 +651,7 @@ pub const reactor = if (builtin.target.os.tag == .linux) struct {
 /// kernel handles, NOT Winsock `SOCKET`s (calling `ws2_32.setsockopt` fails silently
 /// with `WSAENOTSOCK`, leaving Nagle enabled and causing 15.6ms delayed-ACK stalls).
 /// Issue `IOCTL.AFD.SOCKOPT` directly via `std.Io.Operation.device_io_control`.
-pub fn setNoDelay(handle: std.posix.fd_t) void {
+pub fn setNoDelay(handle: SocketHandle) void {
     if (builtin.os.tag == .windows) {
         const win = std.os.windows;
         var one: u32 = 1;
@@ -627,7 +678,7 @@ pub fn setNoDelay(handle: std.posix.fd_t) void {
 }
 
 /// Read TCP_NODELAY state for a socket (used by tests to verify `setNoDelay`).
-fn getNoDelay(handle: std.posix.fd_t) !bool {
+fn getNoDelay(handle: SocketHandle) !bool {
     if (builtin.os.tag == .windows) {
         const win = std.os.windows;
         var val: u32 = 0;
@@ -665,17 +716,12 @@ fn getNoDelay(handle: std.posix.fd_t) !bool {
 ///
 /// Windows: `SO_SNDTIMEO` is a DWORD in milliseconds.
 /// POSIX: `struct timeval`.
-pub fn setSendTimeoutMs(handle: std.posix.fd_t, timeout_ms: u32) void {
+pub fn setSendTimeoutMs(handle: SocketHandle, timeout_ms: u32) void {
     if (builtin.os.tag == .windows) {
-        const setsockopt = @extern(
-            *const fn (usize, c_int, c_int, [*]const u8, c_int) callconv(.c) c_int,
-            .{ .name = "setsockopt", .library_name = "ws2_32" },
-        );
-        // winsock2.h
-        const SOL_SOCKET: c_int = 0xffff;
-        const SO_SNDTIMEO: c_int = 0x1005;
-        var ms: u32 = timeout_ms;
-        _ = setsockopt(@intFromPtr(handle), SOL_SOCKET, SO_SNDTIMEO, @ptrCast(&ms), @sizeOf(u32));
+        // Windows sockets created by Zig `std.Io.net` are raw `\Device\Afd\Endpoint`
+        // handles, not Winsock `SOCKET`s (ws2_32.setsockopt returns WSAENOTSOCK).
+        // `Stream.write_timeout_ms` enforces the exact send deadline via AFD wait.
+        return;
     } else {
         const sec: i64 = @intCast(timeout_ms / 1000);
         const usec: i64 = @as(i64, @intCast(timeout_ms % 1000)) * 1000;
@@ -689,13 +735,12 @@ pub fn setSendTimeoutMs(handle: std.posix.fd_t, timeout_ms: u32) void {
     }
 }
 
-/// Windows AFD write with lazy deadline computation: skips `nowNs()` completely
-/// on the common synchronous `.SUCCESS` completion path, while still enforcing
-/// `timeout_ms` across `.PENDING` waits and multi-chunk partial writes.
-fn socketWindowsWriteWithTimeout(
+/// Windows AFD 1- or 2-buffer scatter-gather write with lazy deadline computation.
+fn socketWindowsWriteIovWithTimeout(
     event_slot: *?std.os.windows.HANDLE,
-    handle: std.posix.fd_t,
-    buf: []const u8,
+    handle: SocketHandle,
+    a: []const u8,
+    b: []const u8,
     timeout_ms: usize,
     deadline_opt: *?i128,
 ) !usize {
@@ -710,10 +755,20 @@ fn socketWindowsWriteWithTimeout(
         event_slot.* = ev;
         break :blk ev;
     };
-    var iovec = win.AFD.WSABUF(.@"const"){ .len = @intCast(@min(buf.len, std.math.maxInt(u32))), .buf = buf.ptr };
+    var iovecs: [2]win.AFD.WSABUF(.@"const") = undefined;
+    var count: u32 = 0;
+    if (a.len > 0) {
+        iovecs[count] = .{ .len = @intCast(@min(a.len, std.math.maxInt(u32))), .buf = a.ptr };
+        count += 1;
+    }
+    if (b.len > 0) {
+        iovecs[count] = .{ .len = @intCast(@min(b.len, std.math.maxInt(u32))), .buf = b.ptr };
+        count += 1;
+    }
+    if (count == 0) return 0;
     const request: win.AFD.SEND_INFO = .{
-        .BufferArray = @ptrCast(&iovec),
-        .BufferCount = 1,
+        .BufferArray = &iovecs,
+        .BufferCount = count,
         .AfdFlags = .{ .NO_FAST_IO = true, .OVERLAPPED = true },
         .TdiFlags = .{},
     };
@@ -743,13 +798,23 @@ fn socketWindowsWriteWithTimeout(
     return iosb.Information;
 }
 
-/// Windows sockets created by Zig use AFD directly and are not Winsock socket
-/// objects. Submit the same AFD read/write as std.Io, but wait on a per-Stream
-/// reusable event handle with a deadline. Always cancel AND drain a pending
-/// request before its stack buffers or the destination can go out of scope.
-fn socketWindowsBefore(comptime reading: bool, event_slot: *?std.os.windows.HANDLE, handle: std.posix.fd_t, buf: if (reading) []u8 else []const u8, deadline_ns: i128) !usize {
+/// Windows AFD read with lazy deadline computation: skips `nowNs()` completely
+/// on synchronous `.SUCCESS` completion when no hard `read_limit_ns` is set, and
+/// calls `nowNs()` only once on `.PENDING`.
+fn socketWindowsReadWithTimeout(
+    event_slot: *?std.os.windows.HANDLE,
+    handle: SocketHandle,
+    buf: []u8,
+    timeout_ms: usize,
+    deadline_opt: *?i128,
+    limit_opt: ?i128,
+) !usize {
     const win = std.os.windows;
-    if (deadline_ns <= nowNs()) return error.Timeout;
+    if (limit_opt) |lim| {
+        if (lim <= nowNs()) return error.Timeout;
+    } else if (deadline_opt.*) |d| {
+        if (d <= nowNs()) return error.Timeout;
+    }
     const event = event_slot.* orelse blk: {
         var ev: win.HANDLE = undefined;
         const event_all_access: win.ACCESS_MASK = @bitCast(@as(u32, 0x001f0003));
@@ -757,19 +822,26 @@ fn socketWindowsBefore(comptime reading: bool, event_slot: *?std.os.windows.HAND
         event_slot.* = ev;
         break :blk ev;
     };
-    var iovec = win.AFD.WSABUF(if (reading) .@"var" else .@"const"){ .len = @intCast(@min(buf.len, std.math.maxInt(u32))), .buf = buf.ptr };
-    const request: if (reading) win.AFD.RECV_INFO else win.AFD.SEND_INFO = .{
+    var iovec = win.AFD.WSABUF(.@"var"){ .len = @intCast(@min(buf.len, std.math.maxInt(u32))), .buf = buf.ptr };
+    const request: win.AFD.RECV_INFO = .{
         .BufferArray = @ptrCast(&iovec),
         .BufferCount = 1,
         .AfdFlags = .{ .NO_FAST_IO = true, .OVERLAPPED = true },
-        .TdiFlags = if (reading) .{ .NORMAL = true } else .{},
+        .TdiFlags = .{ .NORMAL = true },
     };
     var iosb: win.IO_STATUS_BLOCK = undefined;
-    const status = win.ntdll.NtDeviceIoControlFile(handle, event, null, null, &iosb, if (reading) win.IOCTL.AFD.RECEIVE else win.IOCTL.AFD.SEND, &request, @sizeOf(@TypeOf(request)), null, 0);
+    const status = win.ntdll.NtDeviceIoControlFile(handle, event, null, null, &iosb, win.IOCTL.AFD.RECEIVE, &request, @sizeOf(@TypeOf(request)), null, 0);
     switch (status) {
         .SUCCESS => {},
         .PENDING => {
-            const remaining = @max(deadline_ns - nowNs(), 0);
+            const now = nowNs();
+            var d = deadline_opt.* orelse blk: {
+                const computed = now + @as(i128, timeout_ms) * 1_000_000;
+                deadline_opt.* = computed;
+                break :blk computed;
+            };
+            if (limit_opt) |lim| d = @min(d, lim);
+            const remaining = @max(d - now, 0);
             const timeout: i64 = -@as(i64, @intCast(@min(@divTrunc(remaining + 99, 100), std.math.maxInt(i64))));
             const waited = win.ntdll.NtWaitForSingleObject(event, .FALSE, &timeout);
             if (waited != .SUCCESS) {
@@ -831,7 +903,7 @@ fn waitWritable(handle: std.posix.fd_t, deadline_ns: i128) !void {
 /// `std.posix.getpeername` is a hard `@compileError` on Windows, so the
 /// Windows path calls Winsock's `getpeername` directly (same pattern as
 /// `setNoDelay` above) and parses the raw sockaddr bytes.
-pub fn getPeerAddress(handle: std.posix.fd_t) ?net.Address {
+pub fn getPeerAddress(handle: SocketHandle) ?net.Address {
     if (builtin.os.tag == .windows) {
         const getpeername_fn = @extern(
             *const fn (usize, [*]u8, *c_int) callconv(.c) c_int,
@@ -946,6 +1018,7 @@ pub const net = if (wasm_target) struct {} else struct {
         inner: std.Io.net.Stream,
         read_timeout_ms: usize = 0,
         read_deadline_ns: ?i128 = null,
+        read_lazy_deadline: bool = false,
         /// Optional session deadline (e.g. accept-to-AUTH). Message boundaries
         /// cannot extend it. The owner clears it only after authentication.
         read_limit_ns: ?i128 = null,
@@ -955,16 +1028,45 @@ pub const net = if (wasm_target) struct {} else struct {
 
         pub fn beginRead(self: *Stream, timeout_ms: usize, allow_idle: bool) void {
             self.read_timeout_ms = timeout_ms;
-            self.read_deadline_ns = if (allow_idle) null else nowNs() + @as(i128, timeout_ms) * 1_000_000;
+            if (allow_idle) {
+                self.read_deadline_ns = null;
+                self.read_lazy_deadline = false;
+            } else if (builtin.os.tag == .windows) {
+                self.read_deadline_ns = null;
+                self.read_lazy_deadline = true;
+            } else {
+                self.read_deadline_ns = nowNs() + @as(i128, timeout_ms) * 1_000_000;
+                self.read_lazy_deadline = false;
+            }
         }
 
         pub fn read(self: *Stream, buf: []u8) !usize {
             if (buf.len == 0) return 0;
+            const handle = self.inner.socket.handle;
+            if (builtin.os.tag == .windows) {
+                if (self.read_lazy_deadline or self.read_deadline_ns != null or self.read_limit_ns != null) {
+                    const n = try socketWindowsReadWithTimeout(
+                        &self.afd_read_event,
+                        handle,
+                        buf,
+                        self.read_timeout_ms,
+                        &self.read_deadline_ns,
+                        self.read_limit_ns,
+                    );
+                    if (n > 0 and self.read_deadline_ns == null and self.read_timeout_ms > 0) {
+                        self.read_lazy_deadline = true;
+                    }
+                    return n;
+                }
+                const n = try self.readAvailable(buf);
+                if (n > 0 and self.read_timeout_ms > 0) {
+                    self.read_lazy_deadline = true;
+                }
+                return n;
+            }
             var deadline = self.read_deadline_ns;
             if (self.read_limit_ns) |limit| deadline = if (deadline) |d| @min(d, limit) else limit;
-            const handle = self.inner.socket.handle;
             const n = if (deadline) |d| blk: {
-                if (builtin.os.tag == .windows) break :blk try socketWindowsBefore(true, &self.afd_read_event, handle, buf, d);
                 try waitReadable(handle, d);
                 break :blk try self.readAvailable(buf);
             } else try self.readAvailable(buf);
@@ -997,33 +1099,49 @@ pub const net = if (wasm_target) struct {} else struct {
         }
 
         pub fn writeAll(self: *Stream, data: []const u8) !void {
+            return self.writeAll2(data, &.{});
+        }
+
+        /// Write two contiguous slices in order using a single scatter-gather
+        /// AFD `WSABUF[2]` send on Windows (or `writev` on POSIX) so a 5-byte
+        /// wire frame header and an arbitrary-size payload travel in one syscall
+        /// with zero intermediate buffer copy.
+        pub fn writeAll2(self: *Stream, first: []const u8, second: []const u8) !void {
+            var a = first;
+            var b = second;
+            if (a.len == 0) {
+                a = b;
+                b = &.{};
+            }
+            if (a.len == 0) return;
+
             const handle = self.inner.socket.handle;
             if (builtin.os.tag == .windows) {
-                // AFD send; use a cancellable request when a deadline is set.
-                // netWrite treats `data[data.len-1]` as the splat pattern, so
-                // `data` must be non-empty: pass the payload as a one-element
-                // vector with splat=1 and an empty header (an empty `data`
-                // slice underflows `data.len - 1` inside the vtable).
                 const zio = io();
-                const empty_header: []const u8 = "";
                 var deadline_opt: ?i128 = null;
-                var written: usize = 0;
-                while (written < data.len) {
-                    const chunk = [_][]const u8{data[written..]};
+                while (a.len > 0) {
                     const n = if (self.write_timeout_ms > 0)
-                        try socketWindowsWriteWithTimeout(&self.afd_write_event, handle, data[written..], self.write_timeout_ms, &deadline_opt)
-                    else
-                        try (try zio.operate(.{ .net_write = .{
+                        try socketWindowsWriteIovWithTimeout(&self.afd_write_event, handle, a, b, self.write_timeout_ms, &deadline_opt)
+                    else blk: {
+                        const chunk = if (b.len > 0) [_][]const u8{ a, b } else [_][]const u8{ a, &.{} };
+                        const slice = if (b.len > 0) chunk[0..2] else chunk[0..1];
+                        break :blk try (try zio.operate(.{ .net_write = .{
                             .socket_handle = handle,
-                            .header = empty_header,
-                            .data = &chunk,
+                            .header = "",
+                            .data = slice,
                             .splat = 1,
                         } })).net_write;
+                    };
                     if (n == 0) return error.BrokenPipe;
-                    written += n;
-                    // If a partial write occurred with a timeout configured, anchor the deadline
-                    // now so remaining chunks are bounded by the total write budget.
-                    if (written < data.len and self.write_timeout_ms > 0 and deadline_opt == null) {
+                    if (n < a.len) {
+                        a = a[n..];
+                    } else {
+                        const rem = n - a.len;
+                        if (rem >= b.len) return;
+                        a = b[rem..];
+                        b = &.{};
+                    }
+                    if (self.write_timeout_ms > 0 and deadline_opt == null) {
                         deadline_opt = nowNs() + @as(i128, self.write_timeout_ms) * 1_000_000;
                     }
                 }
@@ -1031,12 +1149,17 @@ pub const net = if (wasm_target) struct {} else struct {
             }
             const send_flags: u32 = std.posix.MSG.DONTWAIT | (if (builtin.os.tag == .linux) std.posix.MSG.NOSIGNAL else 0);
             var deadline_opt: ?i128 = null;
-            var written: usize = 0;
-            while (written < data.len) {
-                const rc = if (self.write_timeout_ms > 0)
-                    std.c.send(handle, data[written..].ptr, data.len - written, send_flags)
+            while (a.len > 0) {
+                const rc: isize = if (b.len > 0 and self.write_timeout_ms == 0) blk: {
+                    var iov = [2]std.posix.iovec_const{
+                        .{ .base = a.ptr, .len = a.len },
+                        .{ .base = b.ptr, .len = b.len },
+                    };
+                    break :blk std.c.writev(handle, &iov, 2);
+                } else if (self.write_timeout_ms > 0)
+                    std.c.send(handle, a.ptr, a.len, send_flags)
                 else
-                    std.c.write(handle, data[written..].ptr, data.len - written);
+                    std.c.write(handle, a.ptr, a.len);
                 if (rc < 0) {
                     const errno = std.posix.errno(rc);
                     switch (errno) {
@@ -1061,8 +1184,15 @@ pub const net = if (wasm_target) struct {} else struct {
                 }
                 const n: usize = @intCast(rc);
                 if (n == 0) return error.BrokenPipe;
-                written += n;
-                if (written < data.len and self.write_timeout_ms > 0 and deadline_opt == null) {
+                if (n < a.len) {
+                    a = a[n..];
+                } else {
+                    const rem = n - a.len;
+                    if (rem >= b.len) return;
+                    a = b[rem..];
+                    b = &.{};
+                }
+                if (self.write_timeout_ms > 0 and deadline_opt == null) {
                     deadline_opt = nowNs() + @as(i128, self.write_timeout_ms) * 1_000_000;
                 }
             }
@@ -1103,7 +1233,7 @@ pub const net = if (wasm_target) struct {} else struct {
         }
 
         /// Raw fd handle for setsockopt etc.
-        pub fn getHandle(self: *const Stream) std.posix.fd_t {
+        pub fn getHandle(self: *const Stream) SocketHandle {
             return self.inner.socket.handle;
         }
     };

@@ -89,6 +89,7 @@ pub const Server = struct {
     // Thread pool infrastructure
     conn_queue: ConnQueue,
     workers: []std.Thread,
+    spawned_workers: usize = 0,
     connection_limit: ConnectionLimit = .{},
     ip_limiter: IpLimiter,
     sub_reactor: ?*SubReactor = null,
@@ -110,17 +111,22 @@ pub const Server = struct {
         head: usize = 0,
         tail: usize = 0,
         count: usize = 0,
+        depth: std.atomic.Value(usize) = .init(0),
         mutex: core.compat.Mutex = .{},
         futex: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
         fn push(self: *ConnQueue, conn: QueuedConn) bool {
             self.mutex.lock();
-            defer self.mutex.unlock();
-            if (self.count >= CONN_QUEUE_CAP) return false;
+            if (self.count >= CONN_QUEUE_CAP) {
+                self.mutex.unlock();
+                return false;
+            }
             self.items[self.tail] = conn;
             self.tail = (self.tail + 1) % CONN_QUEUE_CAP;
             self.count += 1;
-            // Wake one worker
+            self.depth.store(self.count, .monotonic);
+            self.mutex.unlock();
+            // Wake one worker after releasing mutex so it never immediately blocks on mutex.
             _ = self.futex.fetchAdd(1, .release);
             core.compat.Futex.wake(&self.futex, 1);
             return true;
@@ -133,13 +139,185 @@ pub const Server = struct {
             const conn = self.items[self.head];
             self.head = (self.head + 1) % CONN_QUEUE_CAP;
             self.count -= 1;
+            self.depth.store(self.count, .monotonic);
             return conn;
         }
 
-        fn len(self: *ConnQueue) usize {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            return self.count;
+        fn len(self: *const ConnQueue) usize {
+            return self.depth.load(.monotonic);
+        }
+    };
+
+    /// Single-threaded bump arena owned by one connection worker.
+    /// Small commands allocate out of an inline 32 KiB buffer with zero atomics
+    /// and zero malloc/free; large frames allocate chained heap slabs that are
+    /// unconditionally released on `reset()`, eliminating the `std.heap.ArenaAllocator`
+    /// shrink-leak under `c_allocator` (`resize` returning true as a no-op).
+    const ConnArena = struct {
+        const INLINE_CAP: usize = 32 * 1024;
+        /// Retain at most one warm heap slab up to 512 KiB across commands so
+        /// repeated medium allocations (e.g. per-query scratch) avoid VirtualAlloc
+        /// page faults, while multi-MiB frames are freed immediately on reset.
+        const RETAIN_SLAB_CAP: usize = 512 * 1024;
+        const ChunkHeader = struct {
+            prev: ?*ChunkHeader,
+            alloc_len: usize,
+        };
+
+        child: std.mem.Allocator,
+        inline_buf: [INLINE_CAP]u8 align(16) = undefined,
+        cur_ptr: [*]u8 = undefined,
+        cur_end: usize = 0,
+        cur_cap: usize = INLINE_CAP,
+        chunks: ?*ChunkHeader = null,
+
+        fn init(child: std.mem.Allocator) ConnArena {
+            return .{ .child = child };
+        }
+
+        fn bindInline(self: *ConnArena) void {
+            self.cur_ptr = &self.inline_buf;
+            self.cur_end = 0;
+            self.cur_cap = INLINE_CAP;
+        }
+
+        fn deinit(self: *ConnArena) void {
+            self.freeHeapChunks();
+        }
+
+        inline fn reset(self: *ConnArena) void {
+            if (self.chunks) |head| {
+                // Fast common case: one retained warm slab <= RETAIN_SLAB_CAP.
+                if (head.prev == null and head.alloc_len <= RETAIN_SLAB_CAP) {
+                    const hdr_size = std.mem.alignForward(usize, @sizeOf(ChunkHeader), 16);
+                    self.cur_ptr = @ptrCast(@alignCast(head));
+                    self.cur_end = hdr_size;
+                    self.cur_cap = head.alloc_len;
+                    return;
+                }
+                self.resetHeapChunks();
+                return;
+            }
+            self.cur_ptr = &self.inline_buf;
+            self.cur_end = 0;
+            self.cur_cap = INLINE_CAP;
+        }
+
+        fn resetHeapChunks(self: *ConnArena) void {
+            // Keep at most one slab <= RETAIN_SLAB_CAP (largest eligible), free all others.
+            var kept: ?*ChunkHeader = null;
+            var cur = self.chunks;
+            while (cur) |hdr| {
+                const prev = hdr.prev;
+                if (hdr.alloc_len <= RETAIN_SLAB_CAP and (kept == null or hdr.alloc_len > kept.?.alloc_len)) {
+                    if (kept) |old| {
+                        const old_slice: []align(16) u8 = @as([*]align(16) u8, @ptrCast(@alignCast(old)))[0..old.alloc_len];
+                        self.child.free(old_slice);
+                    }
+                    kept = hdr;
+                } else {
+                    const slice: []align(16) u8 = @as([*]align(16) u8, @ptrCast(@alignCast(hdr)))[0..hdr.alloc_len];
+                    self.child.free(slice);
+                }
+                cur = prev;
+            }
+            if (kept) |k| {
+                k.prev = null;
+                self.chunks = k;
+                const hdr_size = std.mem.alignForward(usize, @sizeOf(ChunkHeader), 16);
+                self.cur_ptr = @ptrCast(@alignCast(k));
+                self.cur_end = hdr_size;
+                self.cur_cap = k.alloc_len;
+            } else {
+                self.chunks = null;
+                self.cur_ptr = &self.inline_buf;
+                self.cur_end = 0;
+                self.cur_cap = INLINE_CAP;
+            }
+        }
+
+        fn freeHeapChunks(self: *ConnArena) void {
+            var cur = self.chunks;
+            self.chunks = null;
+            while (cur) |hdr| {
+                const prev = hdr.prev;
+                const slice: []align(16) u8 = @as([*]align(16) u8, @ptrCast(@alignCast(hdr)))[0..hdr.alloc_len];
+                self.child.free(slice);
+                cur = prev;
+            }
+        }
+
+        fn allocator(self: *ConnArena) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        const vtable: std.mem.Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        };
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            _ = ret_addr;
+            const self: *ConnArena = @ptrCast(@alignCast(ctx));
+            const align_bytes = alignment.toByteUnits();
+            const base_addr = @intFromPtr(self.cur_ptr);
+            const cur_addr = base_addr + self.cur_end;
+            const aligned_addr = std.mem.alignForward(usize, cur_addr, align_bytes);
+            const offset = aligned_addr - base_addr;
+            if (offset <= self.cur_cap and len <= self.cur_cap - offset) {
+                self.cur_end = offset + len;
+                return self.cur_ptr + offset;
+            }
+            // Grow into a new heap slab sized for this allocation (at least 64 KiB).
+            const hdr_size = @sizeOf(ChunkHeader);
+            const pad = @max(align_bytes, 16);
+            const min_need = std.math.add(usize, hdr_size + pad, len) catch return null;
+            const slab_len = @max(min_need, 64 * 1024);
+            const raw = self.child.alignedAlloc(u8, .@"16", slab_len) catch return null;
+            const hdr: *ChunkHeader = @ptrCast(@alignCast(raw.ptr));
+            hdr.* = .{ .prev = self.chunks, .alloc_len = slab_len };
+            self.chunks = hdr;
+            self.cur_ptr = raw.ptr;
+            self.cur_cap = slab_len;
+            const slab_base = @intFromPtr(raw.ptr);
+            const payload_addr = std.mem.alignForward(usize, slab_base + hdr_size, align_bytes);
+            const payload_off = payload_addr - slab_base;
+            self.cur_end = payload_off + len;
+            return raw.ptr + payload_off;
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            _ = alignment;
+            _ = ret_addr;
+            const self: *ConnArena = @ptrCast(@alignCast(ctx));
+            const mem_addr = @intFromPtr(memory.ptr);
+            const base_addr = @intFromPtr(self.cur_ptr);
+            // Fast in-place resize if this allocation sits at the bump frontier.
+            if (mem_addr >= base_addr and mem_addr + memory.len == base_addr + self.cur_end) {
+                const offset = mem_addr - base_addr;
+                if (new_len <= self.cur_cap - offset) {
+                    self.cur_end = offset + new_len;
+                    return true;
+                }
+            }
+            return new_len <= memory.len;
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            return if (resizeFn(ctx, memory, alignment, new_len, ret_addr)) memory.ptr else null;
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            _ = alignment;
+            _ = ret_addr;
+            const self: *ConnArena = @ptrCast(@alignCast(ctx));
+            const mem_addr = @intFromPtr(memory.ptr);
+            const base_addr = @intFromPtr(self.cur_ptr);
+            if (mem_addr >= base_addr and mem_addr + memory.len == base_addr + self.cur_end) {
+                self.cur_end = mem_addr - base_addr;
+            }
         }
     };
 
@@ -174,7 +352,7 @@ pub const Server = struct {
         metrics_shard: usize,
         has_metrics: bool = false,
         /// Reactor-owned active send buffer (swapped O(1) from `conn_ctx.out_buf`).
-        flush_buf: std.ArrayListUnmanaged(u8) = .empty,
+        flush_buf: std.ArrayList(u8) = .empty,
         flush_pos: usize = 0,
         stalled_since_ns: ?i128 = null,
         epoll_out_armed: bool = false,
@@ -201,10 +379,10 @@ pub const Server = struct {
         sleeping: std.atomic.Value(bool) = .init(false),
 
         park_mutex: core.compat.Mutex = .{},
-        park_list: std.ArrayListUnmanaged(*SubSession) = .empty,
+        park_list: std.ArrayList(*SubSession) = .empty,
 
         dirty_mutex: core.compat.Mutex = .{},
-        dirty_list: std.ArrayListUnmanaged(*SubSession) = .empty,
+        dirty_list: std.ArrayList(*SubSession) = .empty,
         /// Set under `dirty_mutex` once `reactorLoop` has released its last dirty refs.
         /// A publisher that arrives later must not queue: nothing would ever release
         /// the retain, and the session's teardown waits for `in_flight == 0`.
@@ -371,7 +549,7 @@ pub const Server = struct {
                     session.flush_pos = 0;
                     session.conn_ctx.out_mutex.lock();
                     if (session.conn_ctx.out_buf.items.len > 0) {
-                        std.mem.swap(std.ArrayListUnmanaged(u8), &session.flush_buf, &session.conn_ctx.out_buf);
+                        std.mem.swap(std.ArrayList(u8), &session.flush_buf, &session.conn_ctx.out_buf);
                     }
                     session.conn_ctx.out_mutex.unlock();
                     if (session.flush_buf.items.len == 0) {
@@ -442,9 +620,9 @@ pub const Server = struct {
 
         fn reactorLoop(self: *SubReactor) void {
             var events: [MAX_EVENTS]rio.Event = undefined;
-            var local_park: std.ArrayListUnmanaged(*SubSession) = .empty;
+            var local_park: std.ArrayList(*SubSession) = .empty;
             defer local_park.deinit(self.allocator);
-            var local_dirty: std.ArrayListUnmanaged(*SubSession) = .empty;
+            var local_dirty: std.ArrayList(*SubSession) = .empty;
             defer local_dirty.deinit(self.allocator);
             var last_sweep_ns = core.compat.nowNs();
 
@@ -452,7 +630,7 @@ pub const Server = struct {
                 // 1. Register newly parked subscriber sessions.
                 self.park_mutex.lock();
                 if (self.park_list.items.len > 0) {
-                    std.mem.swap(std.ArrayListUnmanaged(*SubSession), &local_park, &self.park_list);
+                    std.mem.swap(std.ArrayList(*SubSession), &local_park, &self.park_list);
                 }
                 self.park_mutex.unlock();
 
@@ -483,7 +661,7 @@ pub const Server = struct {
                 // 2. Drain coalesced outbound event batches for all dirty subscribers.
                 self.dirty_mutex.lock();
                 if (self.dirty_list.items.len > 0) {
-                    std.mem.swap(std.ArrayListUnmanaged(*SubSession), &local_dirty, &self.dirty_list);
+                    std.mem.swap(std.ArrayList(*SubSession), &local_dirty, &self.dirty_list);
                 }
                 self.dirty_mutex.unlock();
 
@@ -621,7 +799,7 @@ pub const Server = struct {
         allocator: std.mem.Allocator,
         event_bus: *EventBus,
         stream: ?*core.compat.net.Stream,
-        write_capture: ?*std.ArrayListUnmanaged(u8),
+        write_capture: ?*std.ArrayList(u8),
         write_mutex: core.compat.Mutex,
         subscriptions: std.StringHashMap(u64),
         binary_mode: bool,
@@ -639,7 +817,7 @@ pub const Server = struct {
         parked: std.atomic.Value(bool) = .init(false),
         /// Guards `out_buf` and `auth_state` reads on the async Pub/Sub path (never held across I/O).
         out_mutex: core.compat.Mutex = .{},
-        out_buf: std.ArrayListUnmanaged(u8) = .empty,
+        out_buf: std.ArrayList(u8) = .empty,
         out_queued: std.atomic.Value(bool) = .init(false),
 
         fn init(allocator: std.mem.Allocator, event_bus: *EventBus, stream: ?*core.compat.net.Stream) ConnectionContext {
@@ -659,7 +837,7 @@ pub const Server = struct {
             allocator: std.mem.Allocator,
             event_bus: *EventBus,
             stream: ?*core.compat.net.Stream,
-            write_capture: *std.ArrayListUnmanaged(u8),
+            write_capture: *std.ArrayList(u8),
         ) ConnectionContext {
             return .{
                 .allocator = allocator,
@@ -931,19 +1109,23 @@ pub const Server = struct {
             }
         }
 
-        // Start worker pool
+        // Start worker pool lazily: spin up a small initial cohort and grow on demand
+        // up to `max_workers` only when all existing workers are busy.
         const cpu_count = std.Thread.getCpuCount() catch 4;
-        const num_workers = if (self.config.worker_count > 0)
+        const max_workers = if (self.config.worker_count > 0)
             self.config.worker_count
         else
             @min(cpu_count * 2, 64);
 
-        self.workers = try self.allocator.alloc(std.Thread, num_workers);
-        for (self.workers) |*w| {
-            w.* = try std.Thread.spawn(core.compat.thread_start, workerLoop, .{self});
+        self.workers = try self.allocator.alloc(std.Thread, max_workers);
+        self.spawned_workers = 0;
+        const initial_workers = @min(max_workers, 2);
+        for (0..initial_workers) |_| {
+            self.workers[self.spawned_workers] = try std.Thread.spawn(core.compat.thread_start, workerLoop, .{self});
+            self.spawned_workers += 1;
         }
 
-        std.log.info("WormDB listening on {s}:{d} ({d} workers)", .{ self.config.bind_address, bound_port, num_workers });
+        std.log.info("WormDB listening on {s}:{d} (up to {d} workers)", .{ self.config.bind_address, bound_port, max_workers });
 
         while (self.running.load(.acquire)) {
             var conn = listener.accept() catch |err| {
@@ -990,31 +1172,42 @@ pub const Server = struct {
                 self.connection_limit.release();
                 continue;
             }
+            const active_conns = self.connection_limit.active.load(.acquire);
+            while (self.spawned_workers < self.workers.len and self.spawned_workers < active_conns) {
+                if (std.Thread.spawn(core.compat.thread_start, workerLoop, .{self})) |t| {
+                    self.workers[self.spawned_workers] = t;
+                    self.spawned_workers += 1;
+                } else |_| break;
+            }
             if (self.metrics) |metrics| metrics.setTcpConnectionQueueDepth(self.conn_queue.len());
         }
 
-        // Shutdown: wake all workers so they exit before tearing down SubReactor.
-        for (self.workers) |*w| {
-            _ = self.conn_queue.futex.fetchAdd(1, .release);
-            core.compat.Futex.wake(&self.conn_queue.futex, 1);
+        // Shutdown: wake all spawned workers so they exit before tearing down SubReactor.
+        _ = self.conn_queue.futex.fetchAdd(1, .acq_rel);
+        core.compat.Futex.wake(&self.conn_queue.futex, std.math.maxInt(u32));
+        for (self.workers[0..self.spawned_workers]) |*w| {
             w.join();
         }
         self.allocator.free(self.workers);
         self.workers = &.{};
+        self.spawned_workers = 0;
     }
 
     fn workerLoop(self: *Server) void {
-        while (self.running.load(.acquire)) {
+        while (true) {
+            // Load sequence BEFORE pop() and running check so we never miss a wake
+            // (eliminates both the 10ms idle polling storm and lost-wakeup latency spikes).
+            const seq = self.conn_queue.futex.load(.acquire);
             if (self.conn_queue.pop()) |queued| {
                 if (self.metrics) |metrics| metrics.setTcpConnectionQueueDepth(self.conn_queue.len());
                 switch (queued) {
                     .accepted => |acc| self.handleConnection(acc.conn, acc.ip_key),
                     .resumed => |sess| self.resumeBinarySession(sess),
                 }
-            } else {
-                // Wait for new connections
-                core.compat.Futex.timedWait(&self.conn_queue.futex, self.conn_queue.futex.load(.acquire), 10_000_000);
+                continue;
             }
+            if (!self.running.load(.acquire)) break;
+            core.compat.Futex.wait(&self.conn_queue.futex, seq);
         }
         // Drain remaining connections on shutdown
         while (self.conn_queue.pop()) |queued| {
@@ -1027,11 +1220,11 @@ pub const Server = struct {
     }
 
     /// Ask `run` to return. Safe to call from any thread, before, during or after
-    /// `run`: it only flips the flag. It must not touch `sub_reactor`, which `run`
-    /// creates and frees on its own thread; `run` wakes the reactor itself during
-    /// teardown (`SubReactor.stopAndJoin`).
+    /// `run`: it only flips the flag and wakes parked workers.
     pub fn stop(self: *Server) void {
         self.running.store(false, .release);
+        _ = self.conn_queue.futex.fetchAdd(1, .acq_rel);
+        core.compat.Futex.wake(&self.conn_queue.futex, std.math.maxInt(u32));
     }
 
     /// Final sweep of `conn_queue` during `run` teardown, after the workers and the
@@ -1207,36 +1400,74 @@ pub const Server = struct {
             buf: [16384]u8 = undefined,
             end: usize = 0,
 
-            pub fn writeAll(wa: *@This(), data: []const u8) !void {
-                var remaining = data;
-                while (remaining.len > 0) {
-                    const space = wa.buf.len - wa.end;
-                    if (remaining.len >= space) {
-                        @memcpy(wa.buf[wa.end..][0..space], remaining[0..space]);
-                        wa.end = wa.buf.len;
-                        try wa.flush();
-                        remaining = remaining[space..];
-                    } else {
-                        @memcpy(wa.buf[wa.end..][0..remaining.len], remaining);
-                        wa.end += remaining.len;
-                        break;
-                    }
-                }
-            }
-
-            pub fn flush(wa: *@This()) !void {
-                // Flush any partial event frame left over from SubReactor before sending a command reply
-                // so wire framing stays strictly contiguous across park/unpark boundaries.
+            fn flushPendingEvent(wa: *@This()) !void {
                 if (wa.session.flush_pos < wa.session.flush_buf.items.len) {
                     try wa.s.writeAll(wa.session.flush_buf.items[wa.session.flush_pos..]);
                     wa.session.flush_buf.clearRetainingCapacity();
                     wa.session.flush_pos = 0;
                 }
+            }
+
+            fn sendDirect2(wa: *@This(), a: []const u8, b: []const u8) !void {
+                try wa.flushPendingEvent();
+                if (wa.conn_ctx.reactor == null and wa.conn_ctx.subscriptions.count() > 0) {
+                    wa.conn_ctx.write_mutex.lock();
+                    defer wa.conn_ctx.write_mutex.unlock();
+                    try wa.s.writeAll2(a, b);
+                } else {
+                    try wa.s.writeAll2(a, b);
+                }
+            }
+
+            pub fn writeAll(wa: *@This(), data: []const u8) !void {
+                if (data.len == 0) return;
+                if (wa.end + data.len <= wa.buf.len) {
+                    @memcpy(wa.buf[wa.end..][0..data.len], data);
+                    wa.end += data.len;
+                    return;
+                }
+                // Large write bypass: send buffered prefix + data directly via scatter-gather
+                // without chunking through the 16 KiB bounce buffer.
+                const prefix = wa.buf[0..wa.end];
+                wa.end = 0;
+                try wa.sendDirect2(prefix, data);
+            }
+
+            pub fn writeAll2(wa: *@This(), a: []const u8, b: []const u8) !void {
+                const total = a.len + b.len;
+                if (total == 0) return;
+                if (wa.end + total <= wa.buf.len) {
+                    if (a.len > 0) {
+                        @memcpy(wa.buf[wa.end..][0..a.len], a);
+                        wa.end += a.len;
+                    }
+                    if (b.len > 0) {
+                        @memcpy(wa.buf[wa.end..][0..b.len], b);
+                        wa.end += b.len;
+                    }
+                    return;
+                }
+                // If the header `a` fits into `wa.buf`, coalesce it with any buffered
+                // prefix so [buffered + a, b] goes out in ONE scatter-gather syscall.
+                if (wa.end + a.len <= wa.buf.len) {
+                    if (a.len > 0) {
+                        @memcpy(wa.buf[wa.end..][0..a.len], a);
+                        wa.end += a.len;
+                    }
+                    const prefix = wa.buf[0..wa.end];
+                    wa.end = 0;
+                    try wa.sendDirect2(prefix, b);
+                } else {
+                    try wa.flush();
+                    try wa.sendDirect2(a, b);
+                }
+            }
+
+            pub fn flush(wa: *@This()) !void {
+                try wa.flushPendingEvent();
                 if (wa.end > 0) {
                     const pending = wa.buf[0..wa.end];
                     wa.end = 0;
-                    // On Linux with SubReactor, this worker owns the socket exclusively while unparked.
-                    // On non-Linux (or tests without SubReactor), synchronize with direct EventBus writes.
                     if (wa.conn_ctx.reactor == null and wa.conn_ctx.subscriptions.count() > 0) {
                         wa.conn_ctx.write_mutex.lock();
                         defer wa.conn_ctx.write_mutex.unlock();
@@ -1260,6 +1491,48 @@ pub const Server = struct {
 
             inline fn hasBuffered(adapter: *const @This()) bool {
                 return adapter.pos < adapter.end;
+            }
+
+            /// Zero-copy borrow of `len` contiguous payload bytes directly from `buf`
+            /// whenever `len <= buf.len`. Valid until the next read call (after the
+            /// current command completes and its response has been serialized).
+            pub fn readBorrow(adapter: *@This(), len: usize) !?[]const u8 {
+                if (len > adapter.buf.len) return null;
+                if (adapter.end - adapter.pos >= len) {
+                    const slice = adapter.buf[adapter.pos .. adapter.pos + len];
+                    adapter.pos += len;
+                    if (adapter.pos == adapter.end) {
+                        adapter.pos = 0;
+                        adapter.end = 0;
+                    }
+                    return slice;
+                }
+                // Compact any partial bytes to the front of `buf` and fill until `len`.
+                const avail = adapter.end - adapter.pos;
+                if (avail > 0 and adapter.pos > 0) {
+                    std.mem.copyForwards(u8, adapter.buf[0..avail], adapter.buf[adapter.pos..adapter.end]);
+                }
+                adapter.pos = 0;
+                adapter.end = avail;
+                if (adapter.writer.end > 0) {
+                    adapter.writer.flush() catch return error.EndOfStream;
+                }
+                if (!adapter.deadline_armed) {
+                    adapter.stream.beginRead(adapter.timeout_ms, adapter.allow_idle_at_cmd_start);
+                    adapter.deadline_armed = true;
+                }
+                while (adapter.end < len) {
+                    const n_read = try adapter.stream.read(adapter.buf[adapter.end..]);
+                    if (n_read == 0) return error.EndOfStream;
+                    adapter.end += n_read;
+                }
+                const slice = adapter.buf[0..len];
+                adapter.pos = len;
+                if (adapter.pos == adapter.end) {
+                    adapter.pos = 0;
+                    adapter.end = 0;
+                }
+                return slice;
             }
 
             pub fn read(adapter: *@This(), dest: []u8) !usize {
@@ -1303,17 +1576,18 @@ pub const Server = struct {
             .timeout_ms = self.config.timeout_ms,
         };
 
-        var cmd_arena = std.heap.ArenaAllocator.init(self.allocator);
+        var cmd_arena = ConnArena.init(self.allocator);
+        cmd_arena.bindInline();
         defer cmd_arena.deinit();
 
         const metrics_shard: usize = session.metrics_shard;
         var burst_had_success = false;
 
         while (true) {
-            _ = cmd_arena.reset(.{ .retain_with_limit = ARENA_RETAIN_LIMIT });
+            cmd_arena.reset();
             const arena_alloc = cmd_arena.allocator();
 
-            self.expireAuthState(conn_ctx);
+            if (conn_ctx.auth_state != null) self.expireAuthState(conn_ctx);
             reader.deadline_armed = false;
             reader.allow_idle_at_cmd_start = !reader.hasBuffered() and
                 conn_ctx.subscriptions.count() > 0 and
@@ -2119,7 +2393,7 @@ test "Server SUB/UNSUB command wiring updates subscriber count" {
     try server.processLine("UNSUB updates", &conn_ctx);
     try testing.expectEqual(@as(u64, 0), bus.subscriberCount());
 
-    var capture: std.ArrayListUnmanaged(u8) = .empty;
+    var capture: std.ArrayList(u8) = .empty;
     defer capture.deinit(testing.allocator);
     var bad_ctx = Server.ConnectionContext.initWithCapture(testing.allocator, &bus, null, &capture);
     defer bad_ctx.deinit();
@@ -2505,7 +2779,7 @@ test "TCP framing rejects oversized line and recovers for next valid command" {
 
     var server = Server.init(testing.allocator, &store, &bus, .{});
 
-    var writes: std.ArrayListUnmanaged(u8) = .empty;
+    var writes: std.ArrayList(u8) = .empty;
     defer writes.deinit(testing.allocator);
 
     var conn_ctx = Server.ConnectionContext.initWithCapture(testing.allocator, &bus, null, &writes);
@@ -2819,7 +3093,7 @@ test "binary pipelining coalesces bursts and flushes before partial-frame read" 
 
     // Serialize "WW" + 5 complete frames + the first 3 bytes of a 6th GET frame.
     const VecWriter = struct {
-        list: std.ArrayListUnmanaged(u8) = .empty,
+        list: std.ArrayList(u8) = .empty,
         alloc: std.mem.Allocator,
         pub fn writeAll(self: *@This(), data: []const u8) !void {
             try self.list.appendSlice(self.alloc, data);

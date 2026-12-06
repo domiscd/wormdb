@@ -93,11 +93,23 @@ pub fn readFrameZeroCopyLimited(reader: anytype, allocator: std.mem.Allocator, m
     const payload_len = std.mem.readInt(u32, header[1..5], .big);
     if (payload_len > @min(max_payload, MAX_PAYLOAD_LENGTH)) return error.PayloadTooLarge;
 
-    // Payload stays alive until arena reset — fields are sliced from it.
-    const payload = try allocator.alloc(u8, payload_len);
-    if (payload_len > 0) {
-        try readExact(reader, payload);
-    }
+    // Fast path: if the reader holds the entire frame payload contiguously in its
+    // internal buffer (and stays valid until the next read), borrow it directly
+    // with zero arena allocation and zero memcpy.
+    const payload: []const u8 = if (payload_len == 0)
+        &.{}
+    else if (comptime @hasDecl(@TypeOf(reader.*), "readBorrow")) blk: {
+        if (try reader.readBorrow(payload_len)) |borrowed| {
+            break :blk borrowed;
+        }
+        const buf = try allocator.alloc(u8, payload_len);
+        try readExact(reader, buf);
+        break :blk buf;
+    } else blk: {
+        const buf = try allocator.alloc(u8, payload_len);
+        try readExact(reader, buf);
+        break :blk buf;
+    };
 
     const cmd_id: CommandId = compat.intToEnum(CommandId, cmd_id_byte) catch return error.UnknownCommand;
     return parseCommandPayloadZeroCopy(cmd_id, payload, allocator);
@@ -195,22 +207,19 @@ fn parseCommandPayload(cmd_id: CommandId, payload: []const u8, allocator: std.me
             const procedure = try readBytesField(payload, &pos, allocator);
             errdefer allocator.free(procedure);
 
-            if (pos + 4 > payload.len) {
-                allocator.free(procedure);
-                return error.Corruption;
-            }
+            if (pos + 4 > payload.len) return error.Corruption;
             const arg_count = std.mem.readInt(u32, payload[pos..][0..4], .big);
             pos += 4;
 
-            const args = allocator.alloc([]const u8, arg_count) catch {
-                allocator.free(procedure);
-                return error.OutOfMemory;
-            };
-            var initialized: u32 = 0;
+            // Each arg has at least a 4-byte length prefix. Reject impossible counts
+            // before allocating so a tiny malformed frame cannot trigger a huge alloc.
+            if (arg_count > (payload.len - pos) / 4) return error.Corruption;
+
+            const args = try allocator.alloc([]const u8, arg_count);
+            var initialized: usize = 0;
             errdefer {
                 for (args[0..initialized]) |a| allocator.free(a);
                 allocator.free(args);
-                allocator.free(procedure);
             }
 
             for (0..arg_count) |i| {
@@ -218,12 +227,7 @@ fn parseCommandPayload(cmd_id: CommandId, payload: []const u8, allocator: std.me
                 initialized += 1;
             }
 
-            if (pos != payload.len) {
-                for (args[0..initialized]) |a| allocator.free(a);
-                allocator.free(args);
-                allocator.free(procedure);
-                return error.Corruption;
-            }
+            if (pos != payload.len) return error.Corruption;
 
             return .{ .exec = .{ .procedure = procedure, .args = args } };
         },
@@ -474,8 +478,21 @@ pub fn parseCommandPayloadZeroCopy(cmd_id: CommandId, payload: []const u8, alloc
             return .{ .save = {} };
         },
         .exec => {
-            // EXEC still needs allocating due to variable args array
-            return parseCommandPayload(cmd_id, payload, allocator);
+            // Zero-copy EXEC: slice procedure name and every arg directly out of payload;
+            // only the small slice-header table is allocated from the command arena.
+            const procedure = try sliceBytesField(payload, &pos);
+            if (pos + 4 > payload.len) return error.Corruption;
+            const arg_count = std.mem.readInt(u32, payload[pos..][0..4], .big);
+            pos += 4;
+            if (arg_count > (payload.len - pos) / 4) return error.Corruption;
+
+            const args = try allocator.alloc([]const u8, arg_count);
+            for (0..arg_count) |i| {
+                args[i] = try sliceBytesField(payload, &pos);
+            }
+            if (pos != payload.len) return error.Corruption;
+
+            return .{ .exec = .{ .procedure = @constCast(procedure), .args = args } };
         },
         .auth => {
             const token = try sliceBytesField(payload, &pos);
@@ -519,8 +536,38 @@ pub fn parseCommandPayloadZeroCopy(cmd_id: CommandId, payload: []const u8, alloc
             } };
         },
         .vbulkinsert => {
-            // Variable-length items array needs allocation — delegate.
-            return parseCommandPayload(cmd_id, payload, allocator);
+            // Zero-copy VBULKINSERT: slice namespace, metric, keys, and vectors directly
+            // from payload; only the BulkItem descriptor array is allocated from the arena.
+            const namespace = try sliceBytesField(payload, &pos);
+            const metric = try sliceBytesField(payload, &pos);
+            if (pos + 1 > payload.len) return error.Corruption;
+            const flags = payload[pos];
+            pos += 1;
+            if ((flags & 0b1111_1100) != 0) return error.InvalidFlags;
+
+            if (pos + 4 > payload.len) return error.Corruption;
+            const count: usize = @intCast(std.mem.readInt(u32, payload[pos..][0..4], .big));
+            pos += 4;
+            const min_item_bytes = 4 + 4 + 8;
+            if (count > (payload.len - pos) / min_item_bytes) return error.Corruption;
+
+            const items = try allocator.alloc(Command.VbulkinsertParams.BulkItem, count);
+            for (items) |*it| {
+                it.key = try sliceBytesField(payload, &pos);
+                it.vector = try sliceBytesField(payload, &pos);
+                if (pos + 8 > payload.len) return error.Corruption;
+                it.timestamp = std.mem.readInt(u64, payload[pos..][0..8], .big);
+                pos += 8;
+            }
+            if (pos != payload.len) return error.Corruption;
+
+            return .{ .vbulkinsert = .{
+                .namespace = @constCast(namespace),
+                .metric = @constCast(metric),
+                .worm = (flags & 0x01) != 0,
+                .is_async = (flags & 0x02) != 0,
+                .items = items,
+            } };
         },
         .vrabitq_install => {
             const namespace = try sliceBytesField(payload, &pos);
@@ -594,21 +641,36 @@ pub fn encodeEventFrame(dst: []u8, channel: []const u8, message: []const u8) ![]
 
 pub fn writeResponse(writer: anytype, response: Response) !void {
     var w = writer;
+    const has_write2 = comptime (@typeInfo(@TypeOf(w)) == .pointer and @hasDecl(@typeInfo(@TypeOf(w)).pointer.child, "writeAll2"));
     switch (response) {
         .ok => {
             try writeHeader(w, @backingInt(ResponseCode.ok), 0);
         },
         .value => |maybe_val| {
             if (maybe_val) |val| {
-                try writeHeader(w, @backingInt(ResponseCode.value), @intCast(val.len));
-                if (val.len > 0) try w.writeAll(val);
+                if (comptime has_write2) {
+                    var header: [5]u8 = undefined;
+                    header[0] = @backingInt(ResponseCode.value);
+                    std.mem.writeInt(u32, header[1..5], @intCast(val.len), .big);
+                    try w.writeAll2(&header, val);
+                } else {
+                    try writeHeader(w, @backingInt(ResponseCode.value), @intCast(val.len));
+                    if (val.len > 0) try w.writeAll(val);
+                }
             } else {
                 try writeHeader(w, @backingInt(ResponseCode.null_value), 0);
             }
         },
         .err => |msg| {
-            try writeHeader(w, @backingInt(ResponseCode.err), @intCast(msg.len));
-            if (msg.len > 0) try w.writeAll(msg);
+            if (comptime has_write2) {
+                var header: [5]u8 = undefined;
+                header[0] = @backingInt(ResponseCode.err);
+                std.mem.writeInt(u32, header[1..5], @intCast(msg.len), .big);
+                try w.writeAll2(&header, msg);
+            } else {
+                try writeHeader(w, @backingInt(ResponseCode.err), @intCast(msg.len));
+                if (msg.len > 0) try w.writeAll(msg);
+            }
         },
         .event => |evt| {
             const payload_len: usize = 4 + evt.channel.len + 4 + evt.message.len;
@@ -864,7 +926,7 @@ fn writeLenPrefixed(writer: anytype, data: []const u8) !void {
 /// (both removed in Zig 0.16). These implement just enough of the old
 /// duck-typed reader/writer surface to drive readFrameAlloc/writeCommand.
 const TestListWriter = struct {
-    list: *std.ArrayListUnmanaged(u8),
+    list: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
 
     pub fn writeAll(self: *TestListWriter, data: []const u8) !void {
@@ -888,7 +950,7 @@ const TestSliceReader = struct {
 test "wire write/read roundtrip SET with spaces" {
     const testing = std.testing;
 
-    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(testing.allocator);
 
     const cmd = Command{ .set = .{ .key = "k", .value = "hello world", .worm = true } };
@@ -924,7 +986,7 @@ test "wire rejects oversized declared payload" {
 test "wire roundtrip VINSERT" {
     const testing = std.testing;
 
-    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(testing.allocator);
 
     // Representative vector bytes: 4 f32 = 16 bytes, with values that would
@@ -965,7 +1027,7 @@ test "wire roundtrip VINSERT" {
 test "wire roundtrip VDELETE" {
     const testing = std.testing;
 
-    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(testing.allocator);
 
     const cmd = Command{ .vdelete = .{
@@ -1014,7 +1076,7 @@ test "wire rejects impossible VBULKINSERT count before allocation" {
 test "wire roundtrip VRABITQ_INSTALL" {
     const testing = std.testing;
 
-    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(testing.allocator);
 
     // d=4 to keep the test data small but exercise the centroid +
