@@ -82,7 +82,7 @@ pub const CheckpointRecord = struct {
     pub fn encodeSigningPayload(self: *const CheckpointRecord, allocator: std.mem.Allocator) ![]u8 {
         try self.validateShape();
 
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
 
         try appendBytes(&out, allocator, CHECKPOINT_SIGNING_DOMAIN);
@@ -114,7 +114,7 @@ pub const CheckpointRecord = struct {
         const signing_payload = try self.encodeSigningPayload(allocator);
         defer allocator.free(signing_payload);
 
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
 
         try appendBytes(&out, allocator, CHECKPOINT_RECORD_DOMAIN);
@@ -262,26 +262,26 @@ fn ensureU32Len(bytes: []const u8) !void {
     if (bytes.len > std.math.maxInt(u32)) return error.FieldTooLarge;
 }
 
-fn appendU8(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u8) !void {
+fn appendU8(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u8) !void {
     try out.append(allocator, value);
 }
 
-fn appendU64(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u64) !void {
+fn appendU64(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u64) !void {
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u64, buf[0..8], value, .big);
     try out.appendSlice(allocator, &buf);
 }
 
-fn appendFixed(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+fn appendFixed(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     try out.appendSlice(allocator, bytes);
 }
 
-fn appendBytes(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+fn appendBytes(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     try out.appendSlice(allocator, bytes);
     try appendU8(out, allocator, 0);
 }
 
-fn appendLenBytes(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+fn appendLenBytes(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     try ensureU32Len(bytes);
     var len_buf: [4]u8 = undefined;
     std.mem.writeInt(u32, len_buf[0..4], @intCast(bytes.len), .big);

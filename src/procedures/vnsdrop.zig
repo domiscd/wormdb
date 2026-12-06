@@ -36,7 +36,7 @@ const PurgeCtx = struct {
     deleted: usize,
     skipped_worm: usize,
     errors: usize,
-    keys_to_delete: std.ArrayListUnmanaged([]u8),
+    keys_to_delete: std.ArrayList([]u8),
     allocator: std.mem.Allocator,
     oom: bool,
 };
@@ -113,7 +113,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     }
 
     if (!purge) {
-        var json: std.ArrayListUnmanaged(u8) = .empty;
+        var json: std.ArrayList(u8) = .empty;
         try json.appendSlice(ctx.allocator, "{\"namespace\":\"");
         try json.appendSlice(ctx.allocator, namespace);
         try json.appendSlice(ctx.allocator, "\",\"index_dropped\":");
@@ -158,7 +158,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     };
 
     // ── Build JSON response ──
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     try json.appendSlice(ctx.allocator, "{\"namespace\":\"");
     try json.appendSlice(ctx.allocator, namespace);
     try json.appendSlice(ctx.allocator, "\",\"index_dropped\":");
@@ -177,7 +177,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     return ctx.value(try json.toOwnedSlice(ctx.allocator));
 }
 
-fn writeUsize(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, n: usize) !void {
+fn writeUsize(list: *std.ArrayList(u8), alloc: std.mem.Allocator, n: usize) !void {
     var buf: [32]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch "0";
     try list.appendSlice(alloc, s);

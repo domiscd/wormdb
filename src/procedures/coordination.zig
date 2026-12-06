@@ -279,7 +279,7 @@ fn loadTaskEvents(
     const prefix = try append_log.eventKeyPrefix(allocator, log_id);
     const results = try store.scanPrefix(prefix, 0, allocator);
 
-    var list: std.ArrayListUnmanaged(TaskEvent) = .empty;
+    var list: std.ArrayList(TaskEvent) = .empty;
     for (results) |r| {
         const view = append_log.decodeEnvelope(r.value) catch continue;
         const parsed = std.json.parseFromSliceLeaky(EventJson, allocator, view.payload, .{
@@ -597,7 +597,7 @@ fn requestPayload(
     hlc_value: u64,
     lease_ms: u64,
 ) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
     try json.appendSlice(allocator, "{\"t\":\"claim.request\",\"task\":");
     try appendJsonString(&json, allocator, task_id);
@@ -620,7 +620,7 @@ fn grantPayload(
     lease_expires_ms: u64,
     hlc_value: u64,
 ) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
     try json.appendSlice(allocator, "{\"t\":\"claim.grant\",\"task\":");
     try appendJsonString(&json, allocator, task_id);
@@ -645,7 +645,7 @@ fn releasePayload(
     outcome: []const u8,
     hlc_value: u64,
 ) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
     try json.appendSlice(allocator, "{\"t\":\"claim.release\",\"task\":");
     try appendJsonString(&json, allocator, task_id);
@@ -665,7 +665,7 @@ fn supersedePayload(
     stale_seq: u64,
     hlc_value: u64,
 ) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
     try json.appendSlice(allocator, "{\"t\":\"task.superseded\",\"task\":");
     try appendJsonString(&json, allocator, task_id);
@@ -689,7 +689,7 @@ const ClaimView = struct {
 };
 
 fn claimJson(allocator: std.mem.Allocator, task_id: []const u8, view: ClaimView) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
     try json.appendSlice(allocator, "{\"granted\":");
     try json.appendSlice(allocator, if (view.granted) "true" else "false");
@@ -719,7 +719,7 @@ fn claimJson(allocator: std.mem.Allocator, task_id: []const u8, view: ClaimView)
 }
 
 fn statusJson(allocator: std.mem.Allocator, task_id: []const u8, st: TaskState) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
     try json.appendSlice(allocator, "{\"task\":");
     try appendJsonString(&json, allocator, task_id);
@@ -772,7 +772,7 @@ fn parseHlcHex(hex: []const u8) ?u64 {
     return std.fmt.parseUnsigned(u64, hex, 16) catch null;
 }
 
-fn appendHlcHex(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, v: u64) !void {
+fn appendHlcHex(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: u64) !void {
     const alphabet = "0123456789abcdef";
     var buf: [16]u8 = undefined;
     for (&buf, 0..) |*c, i| {
@@ -782,13 +782,13 @@ fn appendHlcHex(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator,
     try list.appendSlice(allocator, buf[0..]);
 }
 
-fn appendU64(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, n: u64) !void {
+fn appendU64(list: *std.ArrayList(u8), allocator: std.mem.Allocator, n: u64) !void {
     var buf: [20]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch "0";
     try list.appendSlice(allocator, s);
 }
 
-fn appendJsonString(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+fn appendJsonString(list: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     try list.append(allocator, '"');
     for (bytes) |byte| {
         switch (byte) {

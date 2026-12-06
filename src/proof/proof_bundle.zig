@@ -280,7 +280,7 @@ fn freeScanResultsFrom(allocator: std.mem.Allocator, results: []Store.ScanResult
 pub fn encodeCanonical(allocator: std.mem.Allocator, bundle: ProofBundle) ![]u8 {
     try bundle.validateShape();
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     try appendRaw(&out, allocator, BUNDLE_MAGIC);
@@ -445,7 +445,7 @@ pub fn buildAppendLogMmrBundle(
     var acc = mmr.Accumulator.init(allocator);
     defer acc.deinit();
 
-    var records_list: std.ArrayListUnmanaged(BundleRecord) = .empty;
+    var records_list: std.ArrayList(BundleRecord) = .empty;
     const expected_record_count = try rangeLen(options.from_seq, options.to_seq);
     try records_list.ensureTotalCapacity(aa, expected_record_count);
 
@@ -569,7 +569,7 @@ fn verifyAppendLogRecords(bundle: ProofBundle) !void {
     }
 }
 
-fn encodeCheckpoint(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, cp: checkpoint.CheckpointRecord) !void {
+fn encodeCheckpoint(out: *std.ArrayList(u8), allocator: std.mem.Allocator, cp: checkpoint.CheckpointRecord) !void {
     try appendU8(out, allocator, cp.version);
     try appendLenBytes(out, allocator, cp.log_id);
     try appendU64(out, allocator, cp.from_seq);
@@ -661,37 +661,37 @@ fn rangeLen(from_seq: u64, to_seq: u64) !usize {
     return @intCast(count);
 }
 
-fn appendU8(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u8) !void {
+fn appendU8(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u8) !void {
     try out.append(allocator, value);
 }
 
-fn appendU16(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u16) !void {
+fn appendU16(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u16) !void {
     var buf: [2]u8 = undefined;
     std.mem.writeInt(u16, buf[0..2], value, .big);
     try out.appendSlice(allocator, &buf);
 }
 
-fn appendU32(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u32) !void {
+fn appendU32(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32) !void {
     var buf: [4]u8 = undefined;
     std.mem.writeInt(u32, buf[0..4], value, .big);
     try out.appendSlice(allocator, &buf);
 }
 
-fn appendU64(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u64) !void {
+fn appendU64(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u64) !void {
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u64, buf[0..8], value, .big);
     try out.appendSlice(allocator, &buf);
 }
 
-fn appendHash(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, hash: checkpoint.Hash) !void {
+fn appendHash(out: *std.ArrayList(u8), allocator: std.mem.Allocator, hash: checkpoint.Hash) !void {
     try appendRaw(out, allocator, hash[0..]);
 }
 
-fn appendRaw(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+fn appendRaw(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     try out.appendSlice(allocator, bytes);
 }
 
-fn appendLenBytes(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+fn appendLenBytes(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     try appendU32(out, allocator, try checkedU32(bytes.len));
     try appendRaw(out, allocator, bytes);
 }

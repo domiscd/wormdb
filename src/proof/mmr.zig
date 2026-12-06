@@ -74,7 +74,7 @@ pub const InclusionProof = struct {
 pub const Accumulator = struct {
     allocator: std.mem.Allocator,
     leaf_count: u64 = 0,
-    peaks: std.ArrayListUnmanaged(Mountain) = .empty,
+    peaks: std.ArrayList(Mountain) = .empty,
     nodes: std.AutoHashMapUnmanaged(u128, Hash) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Accumulator {
@@ -239,7 +239,7 @@ pub fn encodeInclusionProof(allocator: std.mem.Allocator, proof: InclusionProof)
     if (proof.path.len > PROOF_MAX_PATH_ITEMS) return error.ProofTooLarge;
     if (proof.peaks.len > PROOF_MAX_PEAKS) return error.ProofTooLarge;
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     try appendBytes(&out, allocator, PROOF_MAGIC);
@@ -416,29 +416,29 @@ fn updateU64(h: *Sha256, value: u64) void {
     h.update(&buf);
 }
 
-fn appendU8(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u8) !void {
+fn appendU8(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u8) !void {
     try out.append(allocator, value);
 }
 
-fn appendU16(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u16) !void {
+fn appendU16(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u16) !void {
     var buf: [2]u8 = undefined;
     std.mem.writeInt(u16, buf[0..2], value, .big);
     try out.appendSlice(allocator, &buf);
 }
 
-fn appendU32(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u32) !void {
+fn appendU32(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32) !void {
     var buf: [4]u8 = undefined;
     std.mem.writeInt(u32, buf[0..4], value, .big);
     try out.appendSlice(allocator, &buf);
 }
 
-fn appendU64(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u64) !void {
+fn appendU64(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u64) !void {
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u64, buf[0..8], value, .big);
     try out.appendSlice(allocator, &buf);
 }
 
-fn appendBytes(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+fn appendBytes(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     try out.appendSlice(allocator, bytes);
 }
 

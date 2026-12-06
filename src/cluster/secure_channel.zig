@@ -130,7 +130,7 @@ pub const SecureStream = struct {
     send_counter: u64 = 0,
     recv_counter: u64 = 0,
     /// Plaintext waiting to be sealed into the next record.
-    tx: std.ArrayListUnmanaged(u8) = .empty,
+    tx: std.ArrayList(u8) = .empty,
     /// Plaintext of the most recently opened record, consumed by `read`.
     rx: []u8 = &.{},
     rx_pos: usize = 0,

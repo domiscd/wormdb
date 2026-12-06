@@ -605,7 +605,7 @@ fn rebuildAccumulatorState(allocator: std.mem.Allocator, store: *Store, log_id: 
     }
 
     var verifier = Verifier.init(log_id);
-    var peaks: std.ArrayListUnmanaged(mmr.Peak) = .empty;
+    var peaks: std.ArrayList(mmr.Peak) = .empty;
     errdefer peaks.deinit(allocator);
     var last_ingest_time_ms: u64 = 0;
 
@@ -620,7 +620,7 @@ fn rebuildAccumulatorState(allocator: std.mem.Allocator, store: *Store, log_id: 
         const record_hash = hashBytes(r.value);
         const next_peaks = try appendLeafToPeaks(allocator, peaks.items, view.seq - 1, record_hash[0..]);
         peaks.deinit(allocator);
-        peaks = std.ArrayListUnmanaged(mmr.Peak).empty;
+        peaks = std.ArrayList(mmr.Peak).empty;
         try peaks.appendSlice(allocator, next_peaks);
         allocator.free(next_peaks);
         last_ingest_time_ms = r.timestamp;
@@ -721,29 +721,29 @@ fn addEnvelopeLen(total: *usize, amount: usize) !void {
     total.* = std.math.add(usize, total.*, amount) catch return error.EnvelopeTooLarge;
 }
 
-fn appendU8(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u8) !void {
+fn appendU8(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u8) !void {
     try out.append(allocator, value);
 }
 
-fn appendU16(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u16) !void {
+fn appendU16(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u16) !void {
     var buf: [2]u8 = undefined;
     std.mem.writeInt(u16, buf[0..2], value, .big);
     try out.appendSlice(allocator, buf[0..]);
 }
 
-fn appendU32(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u32) !void {
+fn appendU32(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32) !void {
     var buf: [4]u8 = undefined;
     std.mem.writeInt(u32, buf[0..4], value, .big);
     try out.appendSlice(allocator, buf[0..]);
 }
 
-fn appendU64(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u64) !void {
+fn appendU64(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u64) !void {
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u64, buf[0..8], value, .big);
     try out.appendSlice(allocator, buf[0..]);
 }
 
-fn appendBytes(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+fn appendBytes(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     try out.appendSlice(allocator, bytes);
 }
 

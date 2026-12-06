@@ -51,7 +51,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
 
     // ── self ──
     var self_hex: [64]u8 = undefined;
@@ -117,7 +117,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
 /// first-appearance (seq) order. Factored out of execute() so tests can
 /// exercise the fold without a cluster.
 fn appendAgentsJson(
-    json: *std.ArrayListUnmanaged(u8),
+    json: *std.ArrayList(u8),
     arena: std.mem.Allocator,
     store: *Store,
     log_id: []const u8,
@@ -215,7 +215,7 @@ test "agents fold: max ingest_time_ms per by identity, non-JSON and by-less even
     try inject(arena, &store, "{\"t\":\"claim.grant\",\"task\":\"t1\",\"winner\":\"agent-a\"}", 260); // no "by": skipped
     try inject(arena, &store, "{\"t\":\"claim.release\",\"task\":\"t1\",\"by\":\"agent-a\",\"outcome\":\"applied\"}", 300);
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     try appendAgentsJson(&json, arena, &store, "coord:presence");
     try testing.expectEqualStrings(
         "{\"id\":\"agent-a\",\"last_seen_ms\":300},{\"id\":\"agent-b\",\"last_seen_ms\":200}",
@@ -231,7 +231,7 @@ test "agents fold: unknown log id yields no entries" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     try appendAgentsJson(&json, arena, &store, "coord:none");
     try testing.expectEqualStrings("", json.items);
 }

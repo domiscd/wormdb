@@ -40,7 +40,7 @@ const SessionContext = struct {
 /// Per-stream state — allocated on STREAM_OPENED, freed on CLOSED.
 const StreamContext = struct {
     session_ctx: *SessionContext,
-    recv_buf: std.ArrayListUnmanaged(u8),
+    recv_buf: std.ArrayList(u8),
 };
 
 /// QUIC/WebTransport gateway server.

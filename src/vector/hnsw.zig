@@ -166,7 +166,7 @@ const BoundedResultHeap = topk_mod.BoundedMaxHeap(PQItem, pqDist);
 
 /// Hole-sifting binary min-heap backed by a reusable `ArrayListUnmanaged`.
 const MinHeap = struct {
-    items: std.ArrayListUnmanaged(PQItem) = .empty,
+    items: std.ArrayList(PQItem) = .empty,
 
     fn deinit(self: *MinHeap, allocator: std.mem.Allocator) void {
         self.items.deinit(allocator);
@@ -238,11 +238,11 @@ const MinHeap = struct {
 const TAG_VISITED_MAX_NODES: usize = 16_384;
 
 const VisitedSet = struct {
-    tags: std.ArrayListUnmanaged(u8) = .empty,
+    tags: std.ArrayList(u8) = .empty,
     gen: u8 = 0,
     use_tags: bool = true,
-    words: std.ArrayListUnmanaged(u64) = .empty,
-    touched: std.ArrayListUnmanaged(u32) = .empty,
+    words: std.ArrayList(u64) = .empty,
+    touched: std.ArrayList(u32) = .empty,
 
     fn deinit(self: *VisitedSet, allocator: std.mem.Allocator) void {
         self.tags.deinit(allocator);
@@ -330,7 +330,7 @@ const STACK_QUERY_CAP: usize = 2048;
 pub const SearchScratch = struct {
     visited: VisitedSet = .{},
     candidates: MinHeap = .{},
-    results_buf: std.ArrayListUnmanaged(PQItem) = .empty,
+    results_buf: std.ArrayList(PQItem) = .empty,
     /// Fallback 64B-aligned query buffer for `vec_stride > STACK_QUERY_CAP`.
     query_buf: []align(64) f32 = @constCast(&EMPTY_F32_SLAB),
 
@@ -474,10 +474,10 @@ const SearchScratchPool = struct {
 /// Dedicated reusable scratch buffers for serialized `insert()` calls.
 const InsertScratch = struct {
     search: SearchScratch = .{},
-    eps: std.ArrayListUnmanaged(PQItem) = .empty,
-    sel_items: std.ArrayListUnmanaged(PQItem) = .empty,
-    prune_cands: std.ArrayListUnmanaged(PQItem) = .empty,
-    prune_sel: std.ArrayListUnmanaged(PQItem) = .empty,
+    eps: std.ArrayList(PQItem) = .empty,
+    sel_items: std.ArrayList(PQItem) = .empty,
+    prune_cands: std.ArrayList(PQItem) = .empty,
+    prune_sel: std.ArrayList(PQItem) = .empty,
 
     fn deinit(self: *InsertScratch, allocator: std.mem.Allocator) void {
         self.search.deinit(allocator);
@@ -552,8 +552,8 @@ pub const Hnsw = struct {
     /// Max neighbor distance after L0 heuristic prune (valid when `FLAG_L0_PRUNED` set).
     l0_max_dist: []f32,
     /// Compact upper-layer storage (only allocated for nodes with `level >= 1`).
-    upper_counts: std.ArrayListUnmanaged(u16),
-    upper_links: std.ArrayListUnmanaged(u32),
+    upper_counts: std.ArrayList(u16),
+    upper_links: std.ArrayList(u32),
     entry_point: ?u32,
     /// Highest level across all nodes.
     top_level: u8,
@@ -1894,7 +1894,7 @@ pub const Hnsw = struct {
         const self = state.hnsw;
         const scratch: *SearchScratch = arg.scratch;
 
-        var eps: std.ArrayListUnmanaged(PQItem) = .empty;
+        var eps: std.ArrayList(PQItem) = .empty;
         defer eps.deinit(self.allocator);
         eps.ensureTotalCapacity(self.allocator, @max(@as(usize, self.params.ef_construction), 64)) catch {
             state.had_error.store(true, .release);
@@ -2217,7 +2217,7 @@ pub const Hnsw = struct {
         new_id: u32,
         new_level: u8,
         scratch: *SearchScratch,
-        eps: *std.ArrayListUnmanaged(PQItem),
+        eps: *std.ArrayList(PQItem),
     ) !void {
         if (builtin.is_test) {
             if (self.fail_link_node_for_test) |fid| {
@@ -3145,7 +3145,7 @@ test "hnsw: custom DistFn works end-to-end" {
 // ╚═══════════════════════════════════════════════════╝
 
 const SerdeHarness = struct {
-    buf: std.ArrayListUnmanaged(u8) = .empty,
+    buf: std.ArrayList(u8) = .empty,
 
     const Writer = struct {
         h: *SerdeHarness,

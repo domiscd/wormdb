@@ -60,7 +60,7 @@ pub fn parse(allocator: std.mem.Allocator, raw: []const u8) PredicateError!Predi
     const expr = unwrapFilterArg(std.mem.trim(u8, raw, " \t\r\n"));
     if (expr.len == 0) return error.InvalidPredicate;
 
-    var clauses: std.ArrayListUnmanaged(Clause) = .empty;
+    var clauses: std.ArrayList(Clause) = .empty;
     errdefer {
         for (clauses.items) |clause| allocator.free(clause.values);
         clauses.deinit(allocator);
@@ -100,7 +100,7 @@ fn parseClause(allocator: std.mem.Allocator, src: []const u8) PredicateError!Cla
 
     if (op_info.op == .in) {
         if (rhs.len < 2 or rhs[0] != '(' or rhs[rhs.len - 1] != ')') return error.InvalidPredicate;
-        var vals: std.ArrayListUnmanaged(Literal) = .empty;
+        var vals: std.ArrayList(Literal) = .empty;
         errdefer vals.deinit(allocator);
         var inner = rhs[1 .. rhs.len - 1];
         while (true) {

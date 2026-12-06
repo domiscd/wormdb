@@ -51,7 +51,7 @@ fn computeInternal(
     const results = try store.scanPrefixFirst(prefix, first_limit orelse 0, allocator);
     defer freeScanResults(allocator, results);
 
-    var leaves: std.ArrayListUnmanaged(Hash) = .empty;
+    var leaves: std.ArrayList(Hash) = .empty;
     defer leaves.deinit(allocator);
     try leaves.ensureTotalCapacity(allocator, results.len);
 

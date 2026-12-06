@@ -76,7 +76,7 @@ fn posixWrite(fd: posix.fd_t, data: []const u8) !usize {
 /// Adapter so `wire.writeResponse` (which takes any writer with `.writeAll`)
 /// can push into an ArrayListUnmanaged (ArrayList.writer() was removed in 0.16).
 const RespBufWriter = struct {
-    buf: *std.ArrayListUnmanaged(u8),
+    buf: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
 
     pub fn writeAll(self: *RespBufWriter, data: []const u8) !void {
@@ -90,7 +90,7 @@ const ConnState = struct {
     recv_len: usize = 0,
     send_buf: []u8 = &.{},
     send_pos: usize = 0,
-    resp_buf: std.ArrayListUnmanaged(u8) = .empty,
+    resp_buf: std.ArrayList(u8) = .empty,
     active: bool = false,
     handshake_done: bool = false,
     /// True when we have data queued to send and are waiting for EPOLLOUT.
@@ -112,7 +112,7 @@ pub const EpollServer = struct {
     epoll_fd: posix.fd_t,
     listener_fd: posix.fd_t,
     conns: []ConnState,
-    free_slots: std.ArrayListUnmanaged(u16),
+    free_slots: std.ArrayList(u16),
     allocator: std.mem.Allocator,
     exec_ctx: executor.ExecContext,
     running: bool,
@@ -186,7 +186,7 @@ pub const EpollServer = struct {
         const conns = try allocator.alloc(ConnState, MAX_CONNS);
         for (conns) |*c| c.* = .{};
 
-        var free_slots: std.ArrayListUnmanaged(u16) = .empty;
+        var free_slots: std.ArrayList(u16) = .empty;
         try free_slots.ensureTotalCapacity(allocator, MAX_CONNS);
         var i: u16 = 0;
         while (i < MAX_CONNS) : (i += 1) {

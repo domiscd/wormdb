@@ -63,7 +63,7 @@ const has_avx512bw: bool = (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .
 const has_avx2: bool = (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .x86) and
     std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
 
-const is_aarch64: bool = (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .aarch64_be);
+const is_aarch64: bool = builtin.cpu.arch == .aarch64;
 
 inline fn fmadd(a: F32xN, b: F32xN, c: F32xN) F32xN {
     return distance.fmaddVec(LANES, a, b, c);

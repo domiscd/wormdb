@@ -230,7 +230,7 @@ pub fn foldExecute(ctx: *Ctx) anyerror!Ctx.Result {
         return ctx.err("trust_fold: log scan failed");
     const fold = try trust_log.foldTrust(arena, from_org, loaded.events, at_ms);
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     try json.appendSlice(arena, "{\"org\":\"");
     try appendOrgHex(&json, arena, from_org);
     try json.appendSlice(arena, "\",\"at_ms\":");
@@ -319,7 +319,7 @@ fn resolveSignature(km: KeyMaterial, canonical: []const u8, from_org: [32]u8) ![
 }
 
 fn parseCapsCsv(allocator: std.mem.Allocator, csv: []const u8) !u8 {
-    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(allocator);
     var it = std.mem.splitScalar(u8, csv, ',');
     while (it.next()) |name| {
@@ -333,7 +333,7 @@ fn parseCapsCsv(allocator: std.mem.Allocator, csv: []const u8) !u8 {
 /// be expressed through this EXEC (the canonical byte format itself has no
 /// such limit — length-prefixed).
 fn parsePrefixesCsv(allocator: std.mem.Allocator, csv: []const u8) ![]const []const u8 {
-    var list: std.ArrayListUnmanaged([]const u8) = .empty;
+    var list: std.ArrayList([]const u8) = .empty;
     errdefer list.deinit(allocator);
     var it = std.mem.splitScalar(u8, csv, ',');
     while (it.next()) |prefix| {
@@ -373,7 +373,7 @@ fn grantPayload(
     granted_at_ms: u64,
     sig: [64]u8,
 ) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
     try json.appendSlice(allocator, "{\"t\":\"trust.grant\",\"from_org\":\"");
     try appendLowerHex(&json, allocator, from_hex);
@@ -413,7 +413,7 @@ fn revokePayload(
     revoked_at_ms: u64,
     sig: [64]u8,
 ) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
     try json.appendSlice(allocator, "{\"t\":\"trust.revoke\",\"from_org\":\"");
     try appendLowerHex(&json, allocator, from_hex);
@@ -431,29 +431,29 @@ fn revokePayload(
 
 /// Append caller-supplied hex normalized to lowercase (hex args may arrive
 /// uppercase; the stored JSON and log ids are canonical lowercase).
-fn appendLowerHex(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, hex: []const u8) !void {
+fn appendLowerHex(list: *std.ArrayList(u8), allocator: std.mem.Allocator, hex: []const u8) !void {
     for (hex) |c| {
         try list.append(allocator, std.ascii.toLower(c));
     }
 }
 
-fn appendOrgHex(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, org: [32]u8) !void {
+fn appendOrgHex(list: *std.ArrayList(u8), allocator: std.mem.Allocator, org: [32]u8) !void {
     const hex = std.fmt.bytesToHex(org, .lower);
     try list.appendSlice(allocator, hex[0..]);
 }
 
-fn appendSigHex(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, sig: [64]u8) !void {
+fn appendSigHex(list: *std.ArrayList(u8), allocator: std.mem.Allocator, sig: [64]u8) !void {
     const hex = std.fmt.bytesToHex(sig, .lower);
     try list.appendSlice(allocator, hex[0..]);
 }
 
-fn appendU64(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, n: u64) !void {
+fn appendU64(list: *std.ArrayList(u8), allocator: std.mem.Allocator, n: u64) !void {
     var buf: [20]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch "0";
     try list.appendSlice(allocator, s);
 }
 
-fn appendJsonString(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+fn appendJsonString(list: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     try list.append(allocator, '"');
     for (bytes) |byte| {
         switch (byte) {

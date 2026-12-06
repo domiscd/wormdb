@@ -41,7 +41,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     const summary = prefix_root.compute(ctx.allocator, ctx.store, prefix, first_limit) catch
         return ctx.err("proof_prefix_root: root computation failed");
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.appendSlice(ctx.allocator, "{\"root_alg\":\"");
     try json.appendSlice(ctx.allocator, prefix_root.ROOT_ALG);
@@ -55,7 +55,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     return ctx.value(try json.toOwnedSlice(ctx.allocator));
 }
 
-fn appendHexBytes(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+fn appendHexBytes(list: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     const alphabet = "0123456789abcdef";
     for (bytes) |byte| {
         try list.append(allocator, alphabet[byte >> 4]);
@@ -63,7 +63,7 @@ fn appendHexBytes(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocato
     }
 }
 
-fn appendUsize(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, n: usize) !void {
+fn appendUsize(list: *std.ArrayList(u8), allocator: std.mem.Allocator, n: usize) !void {
     var buf: [32]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch "0";
     try list.appendSlice(allocator, s);

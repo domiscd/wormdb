@@ -116,7 +116,7 @@ fn validateEmbedderId(id: []const u8) bool {
 // ║  JSON helpers                                      ║
 // ╚═══════════════════════════════════════════════════╝
 
-fn appendJsonEscaped(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, s: []const u8) !void {
+fn appendJsonEscaped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
     for (s) |c| {
         switch (c) {
             '"' => try list.appendSlice(alloc, "\\\""),
@@ -138,19 +138,19 @@ fn appendJsonEscaped(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator
     }
 }
 
-fn writeUsize(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, n: usize) !void {
+fn writeUsize(list: *std.ArrayList(u8), alloc: std.mem.Allocator, n: usize) !void {
     var buf: [32]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch "0";
     try list.appendSlice(alloc, s);
 }
 
-fn writeU64(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, n: u64) !void {
+fn writeU64(list: *std.ArrayList(u8), alloc: std.mem.Allocator, n: u64) !void {
     var buf: [20]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch "0";
     try list.appendSlice(alloc, s);
 }
 
-fn appendFlatMetaFields(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, meta_json: []const u8) !void {
+fn appendFlatMetaFields(list: *std.ArrayList(u8), alloc: std.mem.Allocator, meta_json: []const u8) !void {
     const trimmed = std.mem.trim(u8, meta_json, " \t\r\n");
     if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return;
 
@@ -162,7 +162,7 @@ fn appendFlatMetaFields(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Alloca
 }
 
 fn buildMemAddedEvent(ctx: *Ctx, doc_id: []const u8, meta_json: []const u8, timestamp: u64) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
 
     try json.appendSlice(ctx.allocator, "{\"id\":\"");
@@ -374,7 +374,7 @@ pub fn memInit(ctx: *Ctx) anyerror!Ctx.Result {
     }
 
     // ── Build + persist the config JSON ─────────────────────────
-    var cfg: std.ArrayListUnmanaged(u8) = .empty;
+    var cfg: std.ArrayList(u8) = .empty;
     defer cfg.deinit(ctx.allocator);
     try cfg.appendSlice(ctx.allocator, "{\"embedder_id\":\"");
     try cfg.appendSlice(ctx.allocator, embedder_id);
@@ -699,7 +699,7 @@ pub fn memBulkAdd(ctx: *Ctx) anyerror!Ctx.Result {
         }
     }
 
-    var event_json: std.ArrayListUnmanaged(u8) = .empty;
+    var event_json: std.ArrayList(u8) = .empty;
     defer event_json.deinit(ctx.allocator);
     try event_json.append(ctx.allocator, '[');
     for (ids, 0..) |id, i| {
@@ -748,7 +748,7 @@ pub fn memGet(ctx: *Ctx) anyerror!Ctx.Result {
 
     // Build JSON. meta is inserted raw — it was stored as-is from the
     // client, and re-escaping would double-encode. Garbage in, garbage out.
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.appendSlice(ctx.allocator, "{\"id\":\"");
     try appendJsonEscaped(&json, ctx.allocator, doc_id);
@@ -1057,7 +1057,7 @@ pub fn memQuery(ctx: *Ctx) anyerror!Ctx.Result {
 
     const results = final_heap.sortedDesc();
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.append(ctx.allocator, '[');
 
@@ -1131,7 +1131,7 @@ const RangeScanCtx = struct {
     prefix_len: usize,
     since_ms: u64,
     until_ms: u64,
-    items: std.ArrayListUnmanaged(RangeItem),
+    items: std.ArrayList(RangeItem),
     allocator: std.mem.Allocator,
     oom: bool,
 };
@@ -1219,7 +1219,7 @@ pub fn memRange(ctx: *Ctx) anyerror!Ctx.Result {
 
     std.sort.heap(RangeItem, scan_ctx.items.items, {}, rangeItemLessThan);
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.append(ctx.allocator, '[');
 
@@ -1287,7 +1287,7 @@ pub fn memStats(ctx: *Ctx) anyerror!Ctx.Result {
         }
     }
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.appendSlice(ctx.allocator, "{\"namespace\":\"");
     try appendJsonEscaped(&json, ctx.allocator, ns);
@@ -1366,7 +1366,7 @@ pub fn memHealth(ctx: *Ctx) anyerror!Ctx.Result {
     const pending_vectors = @max(missing_live, hnsw_pending_async);
     const index_caught_up = pending_vectors == 0 and bq_count >= vector_count and (has_index or vector_count == 0);
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.appendSlice(ctx.allocator, "{\"namespace\":\"");
     try appendJsonEscaped(&json, ctx.allocator, ns);
@@ -1463,7 +1463,7 @@ fn collectVerifyId(
 }
 
 fn appendDiffArray(
-    json: *std.ArrayListUnmanaged(u8),
+    json: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     source: *const VerifyIdSet,
     missing_from: *const VerifyIdSet,
@@ -1543,7 +1543,7 @@ pub fn memVerify(ctx: *Ctx) anyerror!Ctx.Result {
         }
     }
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.appendSlice(ctx.allocator, "{\"namespace\":\"");
     try appendJsonEscaped(&json, ctx.allocator, ns);
@@ -1586,7 +1586,7 @@ pub fn memVerify(ctx: *Ctx) anyerror!Ctx.Result {
 // ╚═══════════════════════════════════════════════════╝
 
 const DropCtx = struct {
-    keys: std.ArrayListUnmanaged([]u8),
+    keys: std.ArrayList([]u8),
     allocator: std.mem.Allocator,
     oom: bool,
 };
@@ -1672,7 +1672,7 @@ pub fn memDrop(ctx: *Ctx) anyerror!Ctx.Result {
     };
 
     // ── Response ────────────────────────────────────────────────
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.appendSlice(ctx.allocator, "{\"namespace\":\"");
     try appendJsonEscaped(&json, ctx.allocator, ns);
@@ -1795,7 +1795,7 @@ pub fn memResetIndex(ctx: *Ctx) anyerror!Ctx.Result {
     }
 
     // ── Rewrite config with new embedder_id, preserving metric ──
-    var cfg: std.ArrayListUnmanaged(u8) = .empty;
+    var cfg: std.ArrayList(u8) = .empty;
     defer cfg.deinit(ctx.allocator);
     try cfg.appendSlice(ctx.allocator, "{\"embedder_id\":\"");
     try cfg.appendSlice(ctx.allocator, new_embedder_id);
@@ -1809,7 +1809,7 @@ pub fn memResetIndex(ctx: *Ctx) anyerror!Ctx.Result {
     try ctx.setDurable(config_key, cfg.items);
 
     // ── Response ────────────────────────────────────────────────
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.appendSlice(ctx.allocator, "{\"namespace\":\"");
     try appendJsonEscaped(&json, ctx.allocator, ns);
@@ -1895,7 +1895,7 @@ test "parseMemInitVectorOnlyFlag accepts explicit true and false forms" {
 }
 
 test "appendJsonEscaped handles quotes, backslashes, and control chars" {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
     try appendJsonEscaped(&buf, testing.allocator, "hello\"world\\and\nnewline\t");
     try testing.expectEqualStrings("hello\\\"world\\\\and\\nnewline\\t", buf.items);

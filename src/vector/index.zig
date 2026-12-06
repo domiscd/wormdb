@@ -769,8 +769,8 @@ const PendingInsert = struct {
 /// Async HNSW queue + drainer state. Lives behind `NamespaceIndex.async_queue`;
 /// allocated lazily on transition to async mode.
 const AsyncQueue = struct {
-    items: std.ArrayListUnmanaged(PendingInsert) = .empty,
-    scratch: std.ArrayListUnmanaged(PendingInsert) = .empty, // worker-owned swap buffer
+    items: std.ArrayList(PendingInsert) = .empty,
+    scratch: std.ArrayList(PendingInsert) = .empty, // worker-owned swap buffer
     mutex: if (narrow_atomics) struct {} else std.Io.Mutex = if (narrow_atomics) .{} else .init,
     cond: if (narrow_atomics) struct {} else std.Io.Condition = if (narrow_atomics) .{} else .init,
     shutdown: bool = false,
@@ -796,13 +796,13 @@ pub const NamespaceIndex = struct {
     allocator: std.mem.Allocator,
     hnsw: Hnsw,
     /// keys[node_id] — arena-owned copy of the vec key (e.g. "vec:articles:id").
-    keys: std.ArrayListUnmanaged([]u8),
+    keys: std.ArrayList([]u8),
     /// timestamps[node_id] — from the vec Entry when inserted.
-    timestamps: std.ArrayListUnmanaged(u64),
+    timestamps: std.ArrayList(u64),
     /// Wyhash of each node's raw incoming vector bytes (indexed by node_id).
     /// Preserves identical-write idempotence even when HNSW stores
     /// unit-normalized vectors for `.cosine`.
-    vec_hashes: std.ArrayListUnmanaged(u64),
+    vec_hashes: std.ArrayList(u64),
     /// Reverse lookup: vec key → node_id. Populated on every insertLocked,
     /// so DELETE-style ops can find the graph node to tombstone in O(1).
     /// The map's keys are borrowed from `self.keys` (no extra dupe).
@@ -1051,7 +1051,7 @@ pub const NamespaceIndex = struct {
         const q = self.async_queue orelse return error.AsyncNotEnabled;
 
         // Pre-dupe so we don't hold the queue mutex while allocating.
-        var owned: std.ArrayListUnmanaged(PendingInsert) = .empty;
+        var owned: std.ArrayList(PendingInsert) = .empty;
         defer owned.deinit(self.allocator);
         try owned.ensureTotalCapacity(self.allocator, items.len);
         for (items) |item| {
@@ -1413,14 +1413,14 @@ pub const NamespaceIndex = struct {
                 rq_corr: f32 = 0,
             };
 
-            var staged: std.ArrayListUnmanaged(StagedEntry) = .empty;
+            var staged: std.ArrayList(StagedEntry) = .empty;
             defer {
                 for (staged.items) |st| self.allocator.free(st.key_copy);
                 staged.deinit(self.allocator);
             }
             try staged.ensureTotalCapacity(self.allocator, items.len);
 
-            var batch_vecs: std.ArrayListUnmanaged([]align(1) const f32) = .empty;
+            var batch_vecs: std.ArrayList([]align(1) const f32) = .empty;
             defer batch_vecs.deinit(self.allocator);
             try batch_vecs.ensureTotalCapacity(self.allocator, items.len);
 
@@ -3218,9 +3218,9 @@ pub const NamespaceIndex = struct {
         built_for_rabitq: ?*const RabitqParams,
     ) void {
         std.mem.swap(Hnsw, &self.hnsw, &fresh.hnsw);
-        std.mem.swap(std.ArrayListUnmanaged([]u8), &self.keys, &fresh.keys);
-        std.mem.swap(std.ArrayListUnmanaged(u64), &self.timestamps, &fresh.timestamps);
-        std.mem.swap(std.ArrayListUnmanaged(u64), &self.vec_hashes, &fresh.vec_hashes);
+        std.mem.swap(std.ArrayList([]u8), &self.keys, &fresh.keys);
+        std.mem.swap(std.ArrayList(u64), &self.timestamps, &fresh.timestamps);
+        std.mem.swap(std.ArrayList(u64), &self.vec_hashes, &fresh.vec_hashes);
         std.mem.swap(std.StringHashMapUnmanaged(u32), &self.key_to_node, &fresh.key_to_node);
         std.mem.swap(std.bit_set.Dynamic, &self.tombstones, &fresh.tombstones);
         std.mem.swap(usize, &self.tombstone_count, &fresh.tombstone_count);
@@ -3414,14 +3414,14 @@ pub const NamespaceIndex = struct {
         const node_count = std.mem.readInt(u32, nc_buf[0..4], .little);
 
         // ── Stage 1: read keys + timestamps ──
-        var keys: std.ArrayListUnmanaged([]u8) = .empty;
+        var keys: std.ArrayList([]u8) = .empty;
         errdefer {
             for (keys.items) |k| allocator.free(k);
             keys.deinit(allocator);
         }
         try keys.ensureTotalCapacity(allocator, node_count);
 
-        var timestamps: std.ArrayListUnmanaged(u64) = .empty;
+        var timestamps: std.ArrayList(u64) = .empty;
         errdefer timestamps.deinit(allocator);
         try timestamps.ensureTotalCapacity(allocator, node_count);
 
@@ -3469,7 +3469,7 @@ pub const NamespaceIndex = struct {
         }
 
         // ── Stage 3: read graph, bridging node_id → key lookups ──
-        var vec_hashes: std.ArrayListUnmanaged(u64) = .empty;
+        var vec_hashes: std.ArrayList(u64) = .empty;
         errdefer vec_hashes.deinit(allocator);
         try vec_hashes.resize(allocator, node_count);
         @memset(vec_hashes.items, 0);
@@ -4388,7 +4388,7 @@ test "namespace index: clearLocked resets dim for rebuild under new dim" {
 // ╚═══════════════════════════════════════════════════╝
 
 const RegSerdeHarness = struct {
-    buf: std.ArrayListUnmanaged(u8) = .empty,
+    buf: std.ArrayList(u8) = .empty,
 
     const Writer = struct {
         h: *RegSerdeHarness,

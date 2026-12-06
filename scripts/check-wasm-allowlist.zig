@@ -98,7 +98,7 @@ fn readImports(allocator: std.mem.Allocator, source: []const u8) ![]Import {
     var tree = try std.zig.Ast.parse(allocator, terminated, .{ .mode = .zig });
     defer tree.deinit(allocator);
     if (tree.errors.len != 0) return error.InvalidZigSource;
-    var imports: std.ArrayListUnmanaged(Import) = .empty;
+    var imports: std.ArrayList(Import) = .empty;
     for (0..tree.tokens.len) |i| {
         const t: std.zig.Ast.TokenIndex = @intCast(i);
         if (tree.tokenTag(t) != .builtin or !std.mem.eql(u8, tree.tokenSlice(t), "@import")) continue;
@@ -152,7 +152,7 @@ fn isForbiddenModule(name: []const u8) bool {
 const Guard = struct {
     allocator: std.mem.Allocator,
     seen: std.StringHashMap(void),
-    queue: std.ArrayListUnmanaged([]const u8) = .empty,
+    queue: std.ArrayList([]const u8) = .empty,
     failures: usize = 0,
     /// Edges skipped because they sit in the branch a wasm target doesn't compile.
     gated: usize = 0,
@@ -230,7 +230,7 @@ pub fn main() !void {
 
 fn compiledTargets(allocator: std.mem.Allocator, source: []const u8) ![][]const u8 {
     const imports = try readImports(allocator, source);
-    var targets: std.ArrayListUnmanaged([]const u8) = .empty;
+    var targets: std.ArrayList([]const u8) = .empty;
     for (imports) |import| {
         if (import.compiled) try targets.append(allocator, import.target);
     }

@@ -96,7 +96,7 @@ pub const EventBus = struct {
     /// Subset of `channels` whose names end in `:` or `*` (prefix/wildcard patterns).
     /// Borrowed pointers owned by `channels`; guarded by `mutex`. Keeping these separate
     /// lets `publish()` do an O(1) exact hash lookup in the common no-wildcard case.
-    prefix_channels: std.ArrayListUnmanaged(*Channel) = .empty,
+    prefix_channels: std.ArrayList(*Channel) = .empty,
     mutex: compat.RwLock,
     stats: Stats,
 
@@ -281,7 +281,7 @@ pub const EventBus = struct {
     pub fn publish(self: *EventBus, channel_name: []const u8, message: []const u8) !void {
         var matched_stack: [16]*Channel = undefined;
         var matched_len: usize = 0;
-        var matched_heap: std.ArrayListUnmanaged(*Channel) = .empty;
+        var matched_heap: std.ArrayList(*Channel) = .empty;
         defer matched_heap.deinit(self.allocator);
 
         {
@@ -316,7 +316,7 @@ pub const EventBus = struct {
 
         var deliveries_stack: [32]Delivery = undefined;
         var deliveries_stack_len: usize = 0;
-        var deliveries_heap: std.ArrayListUnmanaged(Delivery) = .empty;
+        var deliveries_heap: std.ArrayList(Delivery) = .empty;
         var delivered_count: usize = 0;
         defer {
             // Releases any retained deliveries that were not yet handed off to the

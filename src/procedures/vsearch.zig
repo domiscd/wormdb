@@ -496,7 +496,7 @@ fn runHnswDispatch(
 // ╚═══════════════════════════════════════════════════╝
 
 /// Fast base-10 formatter for `u64` timestamps and counters.
-pub fn appendU64Dec(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, val: u64) !void {
+pub fn appendU64Dec(list: *std.ArrayList(u8), alloc: std.mem.Allocator, val: u64) !void {
     var buf: [20]u8 = undefined;
     var i: usize = buf.len;
     var v = val;
@@ -514,7 +514,7 @@ pub fn appendU64Dec(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator,
 
 /// Fast fixed-point `{d:.6}` formatter for finite scores with `|x| <= 1e6`;
 /// falls back to `std.fmt.bufPrint` for extreme magnitudes or non-finite values.
-pub fn appendScoreFixed6(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, val: f32) !void {
+pub fn appendScoreFixed6(list: *std.ArrayList(u8), alloc: std.mem.Allocator, val: f32) !void {
     if (!std.math.isFinite(val) or @abs(val) > 1_000_000.0) {
         var fbuf: [32]u8 = undefined;
         const s = std.fmt.bufPrint(&fbuf, "{d:.6}", .{val}) catch "0";
@@ -569,7 +569,7 @@ pub fn appendScoreFixed6(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Alloc
 }
 
 fn emitJson(ctx: *Ctx, results: []const Candidate) !Ctx.Result {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     var cap: usize = 2;
     for (results) |r| cap += r.key.len + 44;
@@ -591,7 +591,7 @@ fn emitJson(ctx: *Ctx, results: []const Candidate) !Ctx.Result {
 }
 
 fn emitJsonFromScored(ctx: *Ctx, results: []const IndexModule.IndexScoredResult) !Ctx.Result {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     var cap: usize = 2;
     for (results) |r| cap += r.key.len + 44;
@@ -613,7 +613,7 @@ fn emitJsonFromScored(ctx: *Ctx, results: []const IndexModule.IndexScoredResult)
 }
 
 fn emitJsonFromHnsw(ctx: *Ctx, results: []const IndexModule.IndexSearchResult, metric: Metric) !Ctx.Result {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     var cap: usize = 2;
     for (results) |r| cap += r.key.len + 44;
@@ -759,7 +759,7 @@ fn serveDirectLocked(
     return null;
 }
 
-pub fn appendJsonEscaped(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, s: []const u8) !void {
+pub fn appendJsonEscaped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
     var start: usize = 0;
     for (s, 0..) |c, i| {
         const esc: ?[]const u8 = switch (c) {

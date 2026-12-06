@@ -52,7 +52,7 @@ const ConnState = struct {
     fd: posix.fd_t = -1,
     recv_buf: [RECV_BUF_SIZE]u8 = undefined,
     recv_len: usize = 0,
-    send_buf: std.ArrayListUnmanaged(u8) = .empty,
+    send_buf: std.ArrayList(u8) = .empty,
     send_pos: usize = 0,
     active: bool = false,
     /// Set to true once the full WormWire handshake (2 bytes) is validated.
@@ -91,7 +91,7 @@ pub const UringServer = struct {
     ring: IoUring,
     listener_fd: posix.fd_t,
     conns: []ConnState,
-    free_slots: std.ArrayListUnmanaged(u16),
+    free_slots: std.ArrayList(u16),
     allocator: std.mem.Allocator,
     exec_ctx: executor.ExecContext,
     running: bool,
@@ -170,7 +170,7 @@ pub const UringServer = struct {
         for (conns) |*c| c.* = .{};
 
         // Free list (all slots initially free)
-        var free_slots: std.ArrayListUnmanaged(u16) = .empty;
+        var free_slots: std.ArrayList(u16) = .empty;
         try free_slots.ensureTotalCapacity(allocator, MAX_CONNS);
         var i: u16 = 0;
         while (i < MAX_CONNS) : (i += 1) {
@@ -382,7 +382,7 @@ pub const UringServer = struct {
     /// `writeAll`) can push into our ArrayListUnmanaged-backed send buffer.
     /// ArrayList.writer() was removed in Zig 0.16.
     const SendBufWriter = struct {
-        buf: *std.ArrayListUnmanaged(u8),
+        buf: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
 
         pub fn writeAll(self: *SendBufWriter, data: []const u8) !void {

@@ -23,7 +23,7 @@ fn validateNs(ns: []const u8) bool {
     return true;
 }
 
-fn appendJsonEscaped(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, s: []const u8) !void {
+fn appendJsonEscaped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
     for (s) |c| {
         switch (c) {
             '"' => try list.appendSlice(alloc, "\\\""),
@@ -76,7 +76,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     else
         auth.NamespaceMode.readwrite;
 
-    var caps: std.ArrayListUnmanaged(auth.Capability) = .empty;
+    var caps: std.ArrayList(auth.Capability) = .empty;
     defer {
         for (caps.items) |cap| ctx.allocator.free(cap.pattern);
         caps.deinit(ctx.allocator);
@@ -95,7 +95,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     const token_b64 = try ctx.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(token.len));
     _ = std.base64.standard.Encoder.encode(token_b64, token);
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.appendSlice(ctx.allocator, "{\"token\":\"");
     try json.appendSlice(ctx.allocator, token_b64);

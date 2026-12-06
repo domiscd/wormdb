@@ -674,8 +674,8 @@ pub const Cluster = struct {
         if (trust.dynamic) |dynamic| dynamic.refresh();
     }
 
-    fn snapshotVectorRegistry(self: *Cluster) std.ArrayListUnmanaged(RegSnap) {
-        var reg_snap: std.ArrayListUnmanaged(RegSnap) = .empty;
+    fn snapshotVectorRegistry(self: *Cluster) std.ArrayList(RegSnap) {
+        var reg_snap: std.ArrayList(RegSnap) = .empty;
         if (self.vector_registry) |reg| {
             reg.lock.lockShared();
             defer reg.lock.unlockShared();
@@ -934,7 +934,7 @@ pub const Cluster = struct {
     ) !ScatterResult {
         // 1. Snapshot up to max_peers ALIVE peers under the membership
         //    read lock (#65 convention — SWIM thread owns the writes).
-        var mesh_ips: std.ArrayListUnmanaged([4]u8) = .empty;
+        var mesh_ips: std.ArrayList([4]u8) = .empty;
         defer mesh_ips.deinit(allocator);
         {
             const zio = core.compat.io();
@@ -952,7 +952,7 @@ pub const Cluster = struct {
         //    real address when known (WG tunnels may not be functional,
         //    e.g. Docker), falling back to the mesh IP. Same chain as
         //    requestPeerPrefixRoot / PeerConnection.connect.
-        var targets: std.ArrayListUnmanaged([4]u8) = .empty;
+        var targets: std.ArrayList([4]u8) = .empty;
         defer targets.deinit(allocator);
         {
             self.mutex.lock();
@@ -979,7 +979,7 @@ pub const Cluster = struct {
         //    dedup is what turns N per-node top-Ks into one global top-K.
         var index = std.StringHashMap(usize).init(allocator);
         defer index.deinit();
-        var items: std.ArrayListUnmanaged(ScatterItem) = .empty;
+        var items: std.ArrayList(ScatterItem) = .empty;
         defer items.deinit(allocator);
 
         var failed: usize = 0;
@@ -1075,7 +1075,7 @@ pub const Cluster = struct {
         allocator: std.mem.Allocator,
         payload: []const u8,
         index: *std.StringHashMap(usize),
-        items: *std.ArrayListUnmanaged(ScatterItem),
+        items: *std.ArrayList(ScatterItem),
     ) !void {
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
         defer parsed.deinit();
@@ -1307,7 +1307,7 @@ pub const Cluster = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(allocator);
 
         // Self identity
@@ -1511,7 +1511,7 @@ pub const Cluster = struct {
         self.last_presence_poll_ns = now;
 
         // Snapshot (pubkey, state) pairs under the membership read lock.
-        var snapshot: std.ArrayListUnmanaged(presence.PeerSnapshot) = .empty;
+        var snapshot: std.ArrayList(presence.PeerSnapshot) = .empty;
         defer snapshot.deinit(self.allocator);
         {
             const zio = core.compat.io();

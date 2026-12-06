@@ -699,7 +699,7 @@ pub const Gateway = struct {
     }
 
     fn wsData(_: *Gateway, conn: *ConnContext, a: std.mem.Allocator, method: []const u8, reqid: []const u8, data_json: []const u8) bool {
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
         buf.appendSlice(a, "{\"jsonrpc\":\"2.0\",\"method\":\"reqdata\",\"params\":{\"method\":\"") catch return false;
         buf.appendSlice(a, method) catch return false;
@@ -713,7 +713,7 @@ pub const Gateway = struct {
     }
 
     fn wsEnd(_: *Gateway, conn: *ConnContext, a: std.mem.Allocator, method: []const u8, reqid: []const u8) bool {
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
         buf.appendSlice(a, "{\"jsonrpc\":\"2.0\",\"method\":\"reqdata\",\"params\":{\"method\":\"") catch return false;
         buf.appendSlice(a, method) catch return false;
@@ -725,7 +725,7 @@ pub const Gateway = struct {
     }
 
     fn wsErr(_: *Gateway, conn: *ConnContext, a: std.mem.Allocator, method: []const u8, reqid: []const u8, msg: []const u8) bool {
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
         buf.appendSlice(a, "{\"jsonrpc\":\"2.0\",\"method\":\"reqdata\",\"params\":{\"method\":\"") catch return false;
         buf.appendSlice(a, method) catch return false;
@@ -831,7 +831,7 @@ pub const Gateway = struct {
     }
 
     const WireListWriter = struct {
-        list: *std.ArrayListUnmanaged(u8),
+        list: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
 
         pub fn writeAll(self: *WireListWriter, data: []const u8) !void {
@@ -840,7 +840,7 @@ pub const Gateway = struct {
     };
 
     fn encodeWireResponseAlloc(allocator: std.mem.Allocator, response: Response) ![]u8 {
-        var encoded: std.ArrayListUnmanaged(u8) = .empty;
+        var encoded: std.ArrayList(u8) = .empty;
         errdefer encoded.deinit(allocator);
 
         var writer = WireListWriter{ .list = &encoded, .allocator = allocator };

@@ -144,8 +144,8 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     const nid_to_idx = try alloc.alloc(i32, total_nodes);
     @memset(nid_to_idx, -1);
 
-    var suffixes: std.ArrayListUnmanaged([]const u8) = .empty;
-    var vecs: std.ArrayListUnmanaged([]align(16) const f32) = .empty;
+    var suffixes: std.ArrayList([]const u8) = .empty;
+    var vecs: std.ArrayList([]align(16) const f32) = .empty;
     try suffixes.ensureTotalCapacity(alloc, ns_idx.liveCount());
     try vecs.ensureTotalCapacity(alloc, ns_idx.liveCount());
 
@@ -183,7 +183,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
         const scratch = try alloc.alloc(hnsw_mod.SearchResult, k_query);
         const filter: ?*const std.bit_set.Dynamic = if (ns_idx.tombstone_count > 0) &ns_idx.tombstones else null;
 
-        var edges: std.ArrayListUnmanaged(LayoutEdge) = .empty;
+        var edges: std.ArrayList(LayoutEdge) = .empty;
         try edges.ensureTotalCapacity(alloc, n * @min(k_nbr, n));
 
         var hnsw_search_scratch = hnsw_mod.SearchScratch.init();
@@ -257,7 +257,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
 
     // Step 5: Serialize compact JSON
     const elapsed_ms = @max(0, compat.nowMs() - start_ms);
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     try json.ensureTotalCapacity(alloc, n * 24 + 128);
 
     var num_buf: [48]u8 = undefined;
@@ -392,7 +392,7 @@ fn normalizeIntoRange(xs: []f32, ys: []f32, target_max: f32) void {
     }
 }
 
-fn appendJsonEscaped(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, s: []const u8) !void {
+fn appendJsonEscaped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
     var chunk_start: usize = 0;
     for (s, 0..) |c, i| {
         const esc: ?[]const u8 = switch (c) {

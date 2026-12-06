@@ -209,10 +209,10 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     const nid_to_idx = try alloc.alloc(i32, total_nodes);
     @memset(nid_to_idx, -1);
 
-    var active_nids: std.ArrayListUnmanaged(u32) = .empty;
-    var active_suffixes: std.ArrayListUnmanaged([]const u8) = .empty;
-    var active_vecs: std.ArrayListUnmanaged([]align(16) const f32) = .empty;
-    var active_groups: std.ArrayListUnmanaged(u64) = .empty;
+    var active_nids: std.ArrayList(u32) = .empty;
+    var active_suffixes: std.ArrayList([]const u8) = .empty;
+    var active_vecs: std.ArrayList([]align(16) const f32) = .empty;
+    var active_groups: std.ArrayList(u64) = .empty;
     try active_nids.ensureTotalCapacity(alloc, ns_idx.liveCount());
     try active_suffixes.ensureTotalCapacity(alloc, ns_idx.liveCount());
     try active_vecs.ensureTotalCapacity(alloc, ns_idx.liveCount());
@@ -245,7 +245,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     const scratch = try alloc.alloc(hnsw_mod.SearchResult, k_query);
     const filter: ?*const std.bit_set.Dynamic = if (ns_idx.tombstone_count > 0) &ns_idx.tombstones else null;
 
-    const adj = try alloc.alloc(std.ArrayListUnmanaged(Edge), n);
+    const adj = try alloc.alloc(std.ArrayList(Edge), n);
     for (adj) |*list| list.* = .empty;
 
     var hnsw_search_scratch = hnsw_mod.SearchScratch.init();
@@ -281,7 +281,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
         }
     }
 
-    var stack_map = std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(u32)).empty;
+    var stack_map = std.AutoHashMapUnmanaged(u32, std.ArrayList(u32)).empty;
     for (0..n) |i| {
         const root = ufFind(uf_parent, @intCast(i));
         const gop = try stack_map.getOrPut(alloc, root);
@@ -291,7 +291,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
 
     const stack_id_of = try alloc.alloc(u32, n);
     @memset(stack_id_of, 0);
-    var stacks: std.ArrayListUnmanaged([]u32) = .empty;
+    var stacks: std.ArrayList([]u32) = .empty;
     {
         var sit = stack_map.valueIterator();
         while (sit.next()) |members| {
@@ -330,7 +330,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     const num_clusters: usize = if (max_label >= 0) @intCast(max_label + 1) else 0;
 
     // Group members per cluster
-    const cluster_members = try alloc.alloc(std.ArrayListUnmanaged(u32), num_clusters);
+    const cluster_members = try alloc.alloc(std.ArrayList(u32), num_clusters);
     for (cluster_members) |*cm| cm.* = .empty;
     for (labels, 0..) |lb, i| {
         if (lb >= 0) {
@@ -374,7 +374,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
         }.desc);
 
         // Pick up to 6 diverse exemplars: top 4 stack-deduped + 50th & 75th percentile
-        var picked: std.ArrayListUnmanaged(u32) = .empty;
+        var picked: std.ArrayList(u32) = .empty;
         var seen_stacks = std.AutoHashMapUnmanaged(u32, void).empty;
         for (scored) |sm| {
             if (picked.items.len >= 4) break;
@@ -403,7 +403,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
 
     // Step 7: Pairwise centroid merge candidates
     const MergePair = struct { a: u32, b: u32, sim: f32 };
-    var merge_pairs: std.ArrayListUnmanaged(MergePair) = .empty;
+    var merge_pairs: std.ArrayList(MergePair) = .empty;
     for (0..num_clusters) |a| {
         var b = a + 1;
         while (b < num_clusters) : (b += 1) {
@@ -422,7 +422,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
 
     // Step 8: Serialize compact JSON response
     const elapsed_ms = @max(0, compat.nowMs() - start_ms);
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     try json.ensureTotalCapacity(alloc, n * 16 + num_clusters * 96 + 256);
 
     var num_buf: [48]u8 = undefined;
@@ -489,7 +489,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     return ctx.value(try json.toOwnedSlice(alloc));
 }
 
-fn upsertEdge(alloc: std.mem.Allocator, list: *std.ArrayListUnmanaged(Edge), to: u32, sim: f32, w: f32) !void {
+fn upsertEdge(alloc: std.mem.Allocator, list: *std.ArrayList(Edge), to: u32, sim: f32, w: f32) !void {
     for (list.items) |*e| {
         if (e.to == to) {
             if (sim > e.sim) e.sim = sim;
@@ -516,14 +516,14 @@ fn ufUnite(parent: []u32, a: u32, b: u32) void {
 }
 
 /// 2-phase Louvain modularity optimization on weighted undirected graph.
-fn runLouvain(alloc: std.mem.Allocator, base_adj: []const std.ArrayListUnmanaged(Edge), resolution: f64) ![]u32 {
+fn runLouvain(alloc: std.mem.Allocator, base_adj: []const std.ArrayList(Edge), resolution: f64) ![]u32 {
     const orig_n = base_adj.len;
     const orig_comm = try alloc.alloc(u32, orig_n);
     for (0..orig_n) |i| orig_comm[i] = @intCast(i);
 
     // Build level-0 weighted adjacency (only w > 0)
     var cur_n: usize = orig_n;
-    var cur_adj = try alloc.alloc(std.ArrayListUnmanaged(WeightedEdge), cur_n);
+    var cur_adj = try alloc.alloc(std.ArrayList(WeightedEdge), cur_n);
     for (0..cur_n) |i| {
         cur_adj[i] = .empty;
         for (base_adj[i].items) |e| {
@@ -620,7 +620,7 @@ fn runLouvain(alloc: std.mem.Allocator, base_adj: []const std.ArrayListUnmanaged
 
         // Coarsen graph
         const new_n: usize = next_super;
-        const new_adj = try alloc.alloc(std.ArrayListUnmanaged(WeightedEdge), new_n);
+        const new_adj = try alloc.alloc(std.ArrayList(WeightedEdge), new_n);
         for (new_adj) |*list| list.* = .empty;
 
         const edge_maps = try alloc.alloc(std.AutoHashMapUnmanaged(u32, f32), new_n);
@@ -653,7 +653,7 @@ fn runLouvain(alloc: std.mem.Allocator, base_adj: []const std.ArrayListUnmanaged
 
 fn absorbAndCompactClusters(
     alloc: std.mem.Allocator,
-    adj: []const std.ArrayListUnmanaged(Edge),
+    adj: []const std.ArrayList(Edge),
     raw_labels: []const u32,
     min_size: usize,
 ) ![]i32 {
@@ -699,7 +699,7 @@ fn absorbAndCompactClusters(
     }
 
     const Pair = struct { old_id: i64, size: usize };
-    var pairs: std.ArrayListUnmanaged(Pair) = .empty;
+    var pairs: std.ArrayList(Pair) = .empty;
     var fit = final_counts.iterator();
     while (fit.next()) |kv| {
         try pairs.append(alloc, .{ .old_id = kv.key_ptr.*, .size = kv.value_ptr.* });
@@ -731,7 +731,7 @@ fn jsonF64(v: std.json.Value) ?f64 {
     };
 }
 
-fn appendJsonEscaped(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, s: []const u8) !void {
+fn appendJsonEscaped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
     var chunk_start: usize = 0;
     for (s, 0..) |c, i| {
         const esc: ?[]const u8 = switch (c) {

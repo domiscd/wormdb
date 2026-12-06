@@ -295,7 +295,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
         dedup_field != null;
 
     var pred_stack: [STACK_PRED_CAP]FilterPred = undefined;
-    var pred_heap: std.ArrayListUnmanaged(FilterPred) = .empty;
+    var pred_heap: std.ArrayList(FilterPred) = .empty;
     defer pred_heap.deinit(ctx.allocator);
 
     const compiled = try compileFilters(
@@ -392,7 +392,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
         seen_req_heap = try ctx.allocator.alloc(bool, compiled.preds.len);
     }
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     const est_per_item: usize = if (include_meta) 256 else 72;
     const est_items = if (used_hnsw) @min(top_k_raw, cand_slice.len) else top_k_raw;
@@ -514,7 +514,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
 }
 
 fn emitCandidateJsonParts(
-    json: *std.ArrayListUnmanaged(u8),
+    json: *std.ArrayList(u8),
     alloc: std.mem.Allocator,
     namespace: []const u8,
     suffix: []const u8,
@@ -544,7 +544,7 @@ fn emitCandidateJsonParts(
 }
 
 fn emitCandidateJson(
-    json: *std.ArrayListUnmanaged(u8),
+    json: *std.ArrayList(u8),
     alloc: std.mem.Allocator,
     cand: RawCandidate,
     include_meta: bool,
@@ -579,7 +579,7 @@ fn emitFilteredCandidates(
     compiled: CompiledFilters,
     seen_req_heap: ?[]bool,
     include_meta: bool,
-    json: *std.ArrayListUnmanaged(u8),
+    json: *std.ArrayList(u8),
 ) !usize {
     var seen_dedup_int: std.AutoHashMapUnmanaged(i64, void) = .empty;
     defer seen_dedup_int.deinit(ctx.allocator);
@@ -759,7 +759,7 @@ fn runBruteForceFiltered(
     compiled: CompiledFilters,
     seen_req_heap: ?[]bool,
     include_meta: bool,
-    json: *std.ArrayListUnmanaged(u8),
+    json: *std.ArrayList(u8),
 ) !void {
     if (meta_prefix.len == 0) return;
 
@@ -767,13 +767,13 @@ fn runBruteForceFiltered(
     const est_n = ctx.countKeys(namespace);
     if (est_n == 0) return;
 
-    var scores: std.ArrayListUnmanaged(ScoreIdx) = .empty;
+    var scores: std.ArrayList(ScoreIdx) = .empty;
     defer scores.deinit(alloc);
     try scores.ensureTotalCapacity(alloc, est_n);
-    var metas: std.ArrayListUnmanaged(EntryMeta) = .empty;
+    var metas: std.ArrayList(EntryMeta) = .empty;
     defer metas.deinit(alloc);
     try metas.ensureTotalCapacity(alloc, est_n);
-    var suffix_arena: std.ArrayListUnmanaged(u8) = .empty;
+    var suffix_arena: std.ArrayList(u8) = .empty;
     defer suffix_arena.deinit(alloc);
     try suffix_arena.ensureTotalCapacity(alloc, est_n * 8);
 
@@ -784,9 +784,9 @@ fn runBruteForceFiltered(
         inv_q_norm: f32,
         metric: Metric,
         alloc: std.mem.Allocator,
-        scores: *std.ArrayListUnmanaged(ScoreIdx),
-        metas: *std.ArrayListUnmanaged(EntryMeta),
-        suffix_arena: *std.ArrayListUnmanaged(u8),
+        scores: *std.ArrayList(ScoreIdx),
+        metas: *std.ArrayList(EntryMeta),
+        suffix_arena: *std.ArrayList(u8),
         oom: bool = false,
 
         fn onEntry(raw: *anyopaque, key: []const u8, val: []const u8, ts: u64, _: bool) Store.ScanAction {
@@ -1067,7 +1067,7 @@ fn finishRemainingViaMetaPrefilter(
     include_meta: bool,
     seen_dedup_int: *const std.AutoHashMapUnmanaged(i64, void),
     seen_dedup_str: *const std.StringHashMapUnmanaged(void),
-    json: *std.ArrayListUnmanaged(u8),
+    json: *std.ArrayList(u8),
 ) !void {
     const needed = top_k_raw - emitted.*;
     if (needed == 0 or rem.len == 0) return;
@@ -1278,7 +1278,7 @@ fn toExpectedVal(v: std.json.Value) ExpectedVal {
 fn compileFilters(
     alloc: std.mem.Allocator,
     pred_stack: *[STACK_PRED_CAP]FilterPred,
-    pred_heap: *std.ArrayListUnmanaged(FilterPred),
+    pred_heap: *std.ArrayList(FilterPred),
     eq_obj: ?std.json.ObjectMap,
     neq_obj: ?std.json.ObjectMap,
     prefix_obj: ?std.json.ObjectMap,
@@ -1303,7 +1303,7 @@ fn compileFilters(
         fn add(
             heap_mode: bool,
             stack_buf: *[STACK_PRED_CAP]FilterPred,
-            heap_list: *std.ArrayListUnmanaged(FilterPred),
+            heap_list: *std.ArrayList(FilterPred),
             n: *usize,
             p: FilterPred,
         ) void {
@@ -1455,7 +1455,7 @@ fn finishEscapedString(
     fallback_alloc: std.mem.Allocator,
 ) ScanFieldError!TokenSlice {
     var stack_len: usize = 0;
-    var heap_list: std.ArrayListUnmanaged(u8) = .empty;
+    var heap_list: std.ArrayList(u8) = .empty;
     var using_heap = false;
     errdefer if (using_heap) heap_list.deinit(fallback_alloc);
 
@@ -1464,7 +1464,7 @@ fn finishEscapedString(
             chunk: []const u8,
             buf: []u8,
             slen: *usize,
-            list: *std.ArrayListUnmanaged(u8),
+            list: *std.ArrayList(u8),
             in_heap: *bool,
             alloc: std.mem.Allocator,
         ) error{OutOfMemory}!void {
@@ -1513,7 +1513,7 @@ fn nextNumberSlice(
         .number => |s| return .{ .slice = s, .heap_owned = false },
         .partial_number => |s| {
             var stack_len: usize = 0;
-            var heap_list: std.ArrayListUnmanaged(u8) = .empty;
+            var heap_list: std.ArrayList(u8) = .empty;
             var using_heap = false;
             errdefer if (using_heap) heap_list.deinit(fallback_alloc);
 
@@ -1900,7 +1900,7 @@ fn evalPredsOnString(
 
 /// Fast 6-decimal fixed-point formatter for normal finite scores (`|s| <= 1e6`),
 /// falling back to `std.fmt.bufPrint` for extreme magnitudes or non-finite values.
-fn appendScore6(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, score: f32) !void {
+fn appendScore6(list: *std.ArrayList(u8), alloc: std.mem.Allocator, score: f32) !void {
     if (std.math.isFinite(score) and @abs(score) <= 1_000_000.0) {
         const neg = score < 0.0;
         const abs_val: f64 = @abs(@as(f64, score));
@@ -1948,7 +1948,7 @@ fn appendScore6(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, sco
     try list.appendSlice(alloc, score_str);
 }
 
-fn appendJsonEscaped(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, s: []const u8) !void {
+fn appendJsonEscaped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
     var chunk_start: usize = 0;
     for (s, 0..) |c, i| {
         const esc: ?[]const u8 = switch (c) {

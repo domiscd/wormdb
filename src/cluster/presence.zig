@@ -137,7 +137,7 @@ pub fn joinJson(
     mesh_ip: [4]u8,
     ts_ms: i64,
 ) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
     var hex: [64]u8 = undefined;
     hexEncode(pubkey, &hex);
@@ -213,7 +213,7 @@ pub fn peerStateName(state: PeerState) []const u8 {
 /// Append one peer entry:
 /// {"node":"<hex64>","name":"...","state":"...","mesh_ip":"a.b.c.d","age_ms":N,"rtt_us":N|null,"incarnation":N,"org":"<hex64>"|null}
 pub fn appendPeerJson(
-    json: *std.ArrayListUnmanaged(u8),
+    json: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     view: PeerView,
 ) !void {
@@ -260,7 +260,7 @@ pub fn hexEncode(bytes: [32]u8, out: *[64]u8) void {
 
 /// Minimal JSON string encoder (quotes + escapes control chars).
 pub fn appendJsonString(
-    list: *std.ArrayListUnmanaged(u8),
+    list: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     bytes: []const u8,
 ) !void {
@@ -475,7 +475,7 @@ test "punchedJson shape" {
 }
 
 test "appendPeerJson: full and null-optional variants" {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     defer json.deinit(testing.allocator);
 
     try appendPeerJson(&json, testing.allocator, .{

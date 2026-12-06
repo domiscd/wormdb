@@ -6,4 +6,5 @@
 	url = https://github.com/microsoft/msquic.git
 [submodule "deps/meshguard"]
 	path = deps/meshguard
-	url = https://github.com/igorls/meshguard
+	url = https://github.com/domiscd/meshguard.git
+	branch = zig-0.18

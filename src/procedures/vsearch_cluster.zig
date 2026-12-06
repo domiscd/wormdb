@@ -200,7 +200,7 @@ pub fn mergeCandidates(
 ) ![]MergedItem {
     var index = std.StringHashMap(usize).init(allocator);
     defer index.deinit();
-    var acc: std.ArrayListUnmanaged(MergedItem) = .empty;
+    var acc: std.ArrayList(MergedItem) = .empty;
     defer acc.deinit(allocator);
 
     for (lists) |list| {
@@ -236,7 +236,7 @@ fn emitClusterJson(
     peers_failed: usize,
     partial: bool,
 ) !Ctx.Result {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     var cap: usize = 80;
     for (items) |r| cap += r.key.len + 60;

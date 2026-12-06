@@ -49,9 +49,9 @@ const EntryMeta = struct {
 /// eliminates 40–200ms per-shard stalls during HNSW construction).
 const CollectCtx = struct {
     allocator: std.mem.Allocator,
-    keys_blob: std.ArrayListUnmanaged(u8) = .empty,
-    vecs_blob: std.ArrayListUnmanaged(f32) = .empty,
-    entries: std.ArrayListUnmanaged(EntryMeta) = .empty,
+    keys_blob: std.ArrayList(u8) = .empty,
+    vecs_blob: std.ArrayList(f32) = .empty,
+    entries: std.ArrayList(EntryMeta) = .empty,
     expected_dim: usize = 0,
     skipped: usize = 0,
     oom: bool = false,
@@ -195,7 +195,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
         ns_idx.swapRebuiltLocked(&fresh, built_for_params);
     }
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.ensureTotalCapacity(ctx.allocator, namespace.len + 64);
     try json.appendSlice(ctx.allocator, "{\"namespace\":\"");

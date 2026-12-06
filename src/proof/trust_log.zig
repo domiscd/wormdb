@@ -93,7 +93,7 @@ pub const RevokeBody = struct {
 ///   ++ u64 granted_at_ms
 /// All integers big-endian (repo wire convention).
 pub fn encodeGrantBytes(allocator: std.mem.Allocator, g: GrantBody) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, GRANT_CONTEXT);
     try out.appendSlice(allocator, g.from_org[0..]);
@@ -113,7 +113,7 @@ pub fn encodeGrantBytes(allocator: std.mem.Allocator, g: GrantBody) ![]u8 {
 ///   "wormdb.trust.revoke.v1\0" ++ from_org(32) ++ to_org(32)
 ///   ++ u64 grant_seq ++ u64 revoked_at_ms
 pub fn encodeRevokeBytes(allocator: std.mem.Allocator, r: RevokeBody) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, REVOKE_CONTEXT);
     try out.appendSlice(allocator, r.from_org[0..]);
@@ -218,7 +218,7 @@ pub fn foldTrust(
     events: []const TrustEvent,
     at_ms: u64,
 ) !FoldResult {
-    var active: std.ArrayListUnmanaged(Capability) = .empty;
+    var active: std.ArrayList(Capability) = .empty;
     errdefer active.deinit(allocator);
     var invalid: usize = 0;
 
@@ -331,7 +331,7 @@ pub fn loadTrustEvents(
     const prefix = try append_log.eventKeyPrefix(allocator, log_id);
     const results = try store.scanPrefix(prefix, 0, allocator);
 
-    var list: std.ArrayListUnmanaged(TrustEvent) = .empty;
+    var list: std.ArrayList(TrustEvent) = .empty;
     errdefer list.deinit(allocator);
     var malformed: usize = 0;
 
@@ -436,13 +436,13 @@ pub const CAP_NAMES = [_]struct { bit: u8, name: []const u8 }{
     .{ .bit = CAP_APPEND, .name = "append" },
 };
 
-fn appendU32(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u32) !void {
+fn appendU32(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32) !void {
     var buf: [4]u8 = undefined;
     std.mem.writeInt(u32, buf[0..4], value, .big);
     try out.appendSlice(allocator, buf[0..]);
 }
 
-fn appendU64(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u64) !void {
+fn appendU64(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u64) !void {
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u64, buf[0..8], value, .big);
     try out.appendSlice(allocator, buf[0..]);

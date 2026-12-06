@@ -64,7 +64,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     for (results) |r| {
         est_bytes += r.key.len + r.value.len + 44;
     }
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     try json.ensureTotalCapacity(ctx.allocator, est_bytes);
     try json.append(ctx.allocator, '[');
 
@@ -86,7 +86,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
 }
 
 /// Escape a string for safe JSON embedding.
-fn appendJsonEscaped(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, s: []const u8) !void {
+fn appendJsonEscaped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
     var chunk_start: usize = 0;
     for (s, 0..) |c, i| {
         const esc: ?[]const u8 = switch (c) {

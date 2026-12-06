@@ -377,7 +377,7 @@ pub fn namespaceCapabilityCount(mode: NamespaceMode) usize {
 
 pub fn appendNamespaceCapabilities(
     allocator: std.mem.Allocator,
-    list: *std.ArrayListUnmanaged(Capability),
+    list: *std.ArrayList(Capability),
     namespace: []const u8,
     mode: NamespaceMode,
 ) !void {
@@ -406,7 +406,7 @@ pub fn appendNamespaceCapabilities(
 
 fn appendCap(
     allocator: std.mem.Allocator,
-    list: *std.ArrayListUnmanaged(Capability),
+    list: *std.ArrayList(Capability),
     op: Operation,
     comptime fmt: []const u8,
     args: anytype,
@@ -417,7 +417,7 @@ fn appendCap(
 
 fn appendCapLiteral(
     allocator: std.mem.Allocator,
-    list: *std.ArrayListUnmanaged(Capability),
+    list: *std.ArrayList(Capability),
     op: Operation,
     match_type: MatchType,
     pattern: []const u8,
@@ -706,7 +706,7 @@ test "commandPermittedUnion: per-item bulk, targetless deny, public pass" {
 test "namespace capability expansion scopes memory access" {
     const testing = std.testing;
 
-    var caps: std.ArrayListUnmanaged(Capability) = .empty;
+    var caps: std.ArrayList(Capability) = .empty;
     defer {
         for (caps.items) |cap| testing.allocator.free(cap.pattern);
         caps.deinit(testing.allocator);

@@ -74,9 +74,9 @@ fn encodeBqWithHandle(
     params_opt: ?*const rabitq.RabitqParams,
     bq_stack: []u8,
     bq_heap: *?[]u8,
-    res_buf: *std.ArrayListUnmanaged(f32),
-    rot_buf: *std.ArrayListUnmanaged(f32),
-    norm_buf: *std.ArrayListUnmanaged(f32),
+    res_buf: *std.ArrayList(f32),
+    rot_buf: *std.ArrayList(f32),
+    norm_buf: *std.ArrayList(f32),
 ) ![]const u8 {
     bq_heap.* = null;
     const dim = vec_f32.len;
@@ -440,7 +440,7 @@ pub fn applyVbulkinsert(
     const stage_sync = registry != null and !is_async and (existing_idx == null or !existing_idx.?.async_mode);
     var staged: ?[]StagedBq = null;
     defer if (staged) |s| allocator.free(s);
-    var bq_blob: std.ArrayListUnmanaged(u8) = .empty;
+    var bq_blob: std.ArrayList(u8) = .empty;
     defer bq_blob.deinit(allocator);
     const tracking_fault: BulkTrackingFault = if (@import("builtin").is_test) bulk_tracking_fault_for_test else .none;
     if (stage_sync and tracking_fault == .none) {
@@ -471,11 +471,11 @@ pub fn applyVbulkinsert(
 
     var bq_key_stack: [512]u8 = undefined;
     var bq_val_stack: [256]u8 = undefined;
-    var res_buf: std.ArrayListUnmanaged(f32) = .empty;
+    var res_buf: std.ArrayList(f32) = .empty;
     defer res_buf.deinit(allocator);
-    var rot_buf: std.ArrayListUnmanaged(f32) = .empty;
+    var rot_buf: std.ArrayList(f32) = .empty;
     defer rot_buf.deinit(allocator);
-    var norm_buf: std.ArrayListUnmanaged(f32) = .empty;
+    var norm_buf: std.ArrayList(f32) = .empty;
     defer norm_buf.deinit(allocator);
 
     var dim_check: ?usize = null;

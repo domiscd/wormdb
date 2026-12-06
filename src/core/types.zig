@@ -12,7 +12,7 @@ const compat = @import("compat.zig");
 pub const Timestamp = u64;
 
 /// Flags for a key-value entry
-pub const EntryFlags = packed struct(u8) {
+pub const EntryFlags = bitpack struct(u8) {
     is_worm: bool, // Write-once-read-many: cannot be modified
     is_deleted: bool, // Tombstone for deletions
     /// Key/value/Entry live in the store's snapshot-load arena, not in

@@ -61,7 +61,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
         };
     };
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     try json.appendSlice(ctx.allocator, "{\"deleted\":true,\"tombstoned\":\"");
     try json.appendSlice(ctx.allocator, tombstone_status);
     try json.appendSlice(ctx.allocator, "\"}");

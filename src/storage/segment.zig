@@ -256,9 +256,9 @@ fn buildOneTableSegment(
     table_id: u32,
     entries: []const TestEntry,
 ) ![]u8 {
-    var blob: std.ArrayListUnmanaged(u8) = .empty;
+    var blob: std.ArrayList(u8) = .empty;
     defer blob.deinit(allocator);
-    var index: std.ArrayListUnmanaged(u8) = .empty;
+    var index: std.ArrayList(u8) = .empty;
     defer index.deinit(allocator);
 
     for (entries) |e| {

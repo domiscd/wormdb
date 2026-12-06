@@ -56,7 +56,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
     try ctx.requireExecTarget(room_target);
 
     // Build message JSON value
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     try json.appendSlice(ctx.allocator, "{\"user\":\"");
     try appendJsonEscaped(&json, ctx.allocator, username);
     try json.appendSlice(ctx.allocator, "\",\"text\":\"");
@@ -80,7 +80,7 @@ pub fn execute(ctx: *Ctx) anyerror!Ctx.Result {
 }
 
 /// Escape a string for safe JSON embedding.
-fn appendJsonEscaped(list: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, s: []const u8) !void {
+fn appendJsonEscaped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
     for (s) |c| {
         switch (c) {
             '"' => try list.appendSlice(alloc, "\\\""),

@@ -47,7 +47,7 @@ pub fn appendExecute(ctx: *Ctx) anyerror!Ctx.Result {
         return ctx.err("append_log_append requires: <log_id> <payload> [ts=<ms>] [attachment_hash_hex...]");
 
     var options = append_log.AppendOptions{};
-    var hashes: std.ArrayListUnmanaged(append_log.Hash) = .empty;
+    var hashes: std.ArrayList(append_log.Hash) = .empty;
     defer hashes.deinit(ctx.allocator);
 
     var i: usize = 2;
@@ -474,7 +474,7 @@ pub fn witnessRequestExecute(ctx: *Ctx) anyerror!Ctx.Result {
     const requested = cluster.requestCheckpointWitnesses(log_id, checkpoint_hash_hex) catch
         return ctx.err("append_log_witness_request: request dispatch failed");
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.appendSlice(ctx.allocator, "{\"requested\":");
     try appendUsize(&json, ctx.allocator, requested);
@@ -554,7 +554,7 @@ pub fn witnessVerifyExecute(ctx: *Ctx) anyerror!Ctx.Result {
     if (!try record.verifySignature(ctx.allocator)) return ctx.value("{\"valid\":false}");
 
     const record_hash = try record.recordHash(ctx.allocator);
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(ctx.allocator);
     try json.appendSlice(ctx.allocator, "{\"valid\":true,\"witness\":");
     try appendWitnessJsonObject(&json, ctx.allocator, record, record_hash, canonical);
@@ -695,7 +695,7 @@ fn proofBundleJson(
     if (acc.len() < loaded.record.to_seq) return error.SequenceNotFound;
     if (!checkpoint.eqlHash(acc.root(), loaded.record.accumulator_root)) return error.CheckpointRootMismatch;
 
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
 
     try json.appendSlice(allocator, "{\"version\":1,\"kind\":\"");
@@ -768,7 +768,7 @@ fn freeScanResults(allocator: std.mem.Allocator, results: []Store.ScanResult) vo
 }
 
 fn appendResultJson(allocator: std.mem.Allocator, result: append_log.AppendResult) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
 
     try json.appendSlice(allocator, "{\"seq\":");
@@ -792,7 +792,7 @@ fn appendResultJson(allocator: std.mem.Allocator, result: append_log.AppendResul
 }
 
 fn mmrProofJson(allocator: std.mem.Allocator, proof: MmrProofData) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
 
     try json.appendSlice(allocator, "{\"seq\":");
@@ -817,14 +817,14 @@ fn checkpointJson(
     record_hash: checkpoint.Hash,
     canonical: []const u8,
 ) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
     try appendCheckpointJsonObject(&json, allocator, record, record_hash, canonical);
     return json.toOwnedSlice(allocator);
 }
 
 fn appendCheckpointJsonObject(
-    json: *std.ArrayListUnmanaged(u8),
+    json: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     record: checkpoint.CheckpointRecord,
     record_hash: checkpoint.Hash,
@@ -870,7 +870,7 @@ fn appendCheckpointJsonObject(
 }
 
 fn verifyReportJson(allocator: std.mem.Allocator, report: append_log.VerifyReport) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
 
     try json.appendSlice(allocator, "{\"count\":");
@@ -953,14 +953,14 @@ fn witnessJson(
     record_hash: witness.Hash,
     canonical: []const u8,
 ) ![]u8 {
-    var json: std.ArrayListUnmanaged(u8) = .empty;
+    var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
     try appendWitnessJsonObject(&json, allocator, record, record_hash, canonical);
     return json.toOwnedSlice(allocator);
 }
 
 fn appendWitnessJsonObject(
-    json: *std.ArrayListUnmanaged(u8),
+    json: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     record: witness.WitnessRecord,
     record_hash: witness.Hash,
@@ -1052,11 +1052,11 @@ fn hexNibble(c: u8) !u8 {
     };
 }
 
-fn appendHashHex(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, hash: append_log.Hash) !void {
+fn appendHashHex(list: *std.ArrayList(u8), allocator: std.mem.Allocator, hash: append_log.Hash) !void {
     try appendHexBytes(list, allocator, hash[0..]);
 }
 
-fn appendHexBytes(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+fn appendHexBytes(list: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     const alphabet = "0123456789abcdef";
     for (bytes) |byte| {
         try list.append(allocator, alphabet[byte >> 4]);
@@ -1064,7 +1064,7 @@ fn appendHexBytes(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocato
     }
 }
 
-fn appendJsonString(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+fn appendJsonString(list: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     try list.append(allocator, '"');
     for (bytes) |byte| {
         switch (byte) {
@@ -1085,13 +1085,13 @@ fn appendJsonString(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Alloca
     try list.append(allocator, '"');
 }
 
-fn appendU64(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, n: u64) !void {
+fn appendU64(list: *std.ArrayList(u8), allocator: std.mem.Allocator, n: u64) !void {
     var buf: [20]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch "0";
     try list.appendSlice(allocator, s);
 }
 
-fn appendUsize(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, n: usize) !void {
+fn appendUsize(list: *std.ArrayList(u8), allocator: std.mem.Allocator, n: usize) !void {
     var buf: [32]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch "0";
     try list.appendSlice(allocator, s);
@@ -1186,15 +1186,15 @@ test "append_log MMR verify procedure accepts generated proof" {
     var proof_data = try buildMmrProof(allocator, &store, "audit-log", 2);
     defer proof_data.deinit(allocator);
 
-    var root_hex: std.ArrayListUnmanaged(u8) = .empty;
+    var root_hex: std.ArrayList(u8) = .empty;
     try appendHashHex(&root_hex, allocator, proof_data.root);
     const root = try root_hex.toOwnedSlice(allocator);
 
-    var record_hash_hex: std.ArrayListUnmanaged(u8) = .empty;
+    var record_hash_hex: std.ArrayList(u8) = .empty;
     try appendHashHex(&record_hash_hex, allocator, proof_data.record_hash);
     const record_hash = try record_hash_hex.toOwnedSlice(allocator);
 
-    var proof_hex_buf: std.ArrayListUnmanaged(u8) = .empty;
+    var proof_hex_buf: std.ArrayList(u8) = .empty;
     try appendHexBytes(&proof_hex_buf, allocator, proof_data.proof_bytes);
     const proof_hex = try proof_hex_buf.toOwnedSlice(allocator);
 
