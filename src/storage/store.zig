@@ -723,14 +723,17 @@ pub const Store = struct {
         const n = self.live_slab_count.load(.acquire);
         if (n == 0) return false;
         const at = @intFromPtr(bytes.ptr);
-        const end = at + bytes.len;
         // Scan newest slabs first — hits on iteration 0 during live ingest.
         var i: usize = n;
         while (i > 0) {
             i -= 1;
             const slab = self.live_slabs[i];
             const lo = @intFromPtr(slab.ptr);
-            if (at >= lo and end <= lo + slab.len) return true;
+            // As in `inSnapshot`: no sum of an address and a length, so a slice that
+            // would end past the top of the address space gets "no", not an overflow trap.
+            if (at < lo) continue;
+            const rel = at - lo;
+            if (rel <= slab.len and bytes.len <= slab.len - rel) return true;
         }
         return false;
     }
@@ -4616,6 +4619,31 @@ test "a snapshot that fails lets go of what writers changed meanwhile" {
     try testing.expectEqualStrings("AAAA", store.get("cut:a").?.value);
     try testing.expect(store.get("cut:c") == null);
     try store.save();
+}
+
+test "isStable knows a live slab from the heap, and a slice that cannot be one" {
+    const testing = std.testing;
+    var store = try Store.init(testing.allocator, .{ .persistence = .none });
+    defer store.deinit();
+
+    // 64 bytes and up go to a live slab, shorter values stay on the heap.
+    const long = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-slab";
+    try store.set("stable:long", long, false);
+    try store.set("stable:short", "heap", false);
+    const in_slab = store.get("stable:long").?.value;
+    try testing.expectEqualStrings(long, in_slab);
+    try testing.expect(store.isStable(in_slab));
+    try testing.expect(store.isStable(in_slab[3..20]));
+    try testing.expect(!store.isStable(store.get("stable:short").?.value));
+    try testing.expect(!store.isStable(long));
+    try testing.expect(!store.isStable(in_slab[0..0]));
+
+    // A slice that would end past the top of the address space, and one that starts in
+    // a slab and runs off its end: "no" for both, and no overflow trap. Neither is read.
+    const top: [*]const u8 = @ptrFromInt(std.math.maxInt(usize) - 3);
+    try testing.expect(!store.isStable(top[0..64]));
+    const slab = store.live_slabs[0];
+    try testing.expect(!store.isStable(in_slab.ptr[0 .. slab.len + 1]));
 }
 
 test "what a store was opened from stays where it is, whatever is written after" {
