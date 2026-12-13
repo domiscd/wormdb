@@ -142,6 +142,9 @@ pub const Store = struct {
     /// when the snapshot is done with it (`endSnapshotRead`).
     retired_mutex: core.compat.Mutex = .{},
     retired: std.ArrayList(Retired) = .empty,
+    /// Bumped and woken each time a snapshot stops reading the live entries; a `retire`
+    /// that could not remember its memory waits here for that.
+    snapshot_done_futex: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     config: Config,
     /// Bump arena owning every snapshot-loaded entry (key, value, and Entry
     /// struct — flagged `arena_owned`). Snapshot data is overwhelmingly the
@@ -337,9 +340,7 @@ pub const Store = struct {
         }
 
         const ordered = try allocator.create(OrderedIndex);
-        errdefer allocator.destroy(ordered);
         ordered.* = OrderedIndex.init(allocator);
-        errdefer ordered.deinit();
 
         var store = Store{
             .allocator = allocator,
@@ -351,6 +352,10 @@ pub const Store = struct {
             .vector_registry = registry,
             .snapshot_arena = std.heap.ArenaAllocator.init(allocator),
         };
+        // A failure from here on (a snapshot that loads and a WAL that does not replay, say)
+        // gives back everything loading built up: the index, the entries, the arena and the
+        // buffer the snapshot was read into.
+        errdefer store.releaseState();
 
         // Load snapshot for full and snapshot modes, skip for none
         if (config.persistence != .none) {
@@ -392,6 +397,12 @@ pub const Store = struct {
             };
         }
         if (self.wal) |*w| w.deinit();
+        self.releaseState();
+    }
+
+    /// Free what the store holds in memory, the WAL aside. For `deinit`, and for an `init`
+    /// that fails after it has started loading.
+    fn releaseState(self: *Store) void {
         self.ordered.deinit();
         self.allocator.destroy(self.ordered);
         for (&self.shards) |*shard| {
@@ -491,10 +502,12 @@ pub const Store = struct {
                     return;
                 }
                 // No memory to remember it by. Wait the snapshot out instead: it
-                // takes no shard lock to finish, so this cannot deadlock.
+                // takes no shard lock to finish, so this cannot deadlock. The wait
+                // ends when the snapshot does (`endSnapshotRead` wakes it), and now
+                // and then in between to try for memory again.
+                const seen = self.snapshot_done_futex.load(.acquire);
                 self.retired_mutex.unlock();
-                var never = std.atomic.Value(u32).init(0);
-                compat.Futex.timedWait(&never, 0, 200_000);
+                compat.Futex.timedWait(&self.snapshot_done_futex, seen, 200_000);
                 self.retired_mutex.lock();
             }
             self.retired_mutex.unlock();
@@ -529,7 +542,11 @@ pub const Store = struct {
         self.snapshot_reading.store(false, .release);
         var kept = self.retired;
         self.retired = .empty;
+        // Under the mutex, so a `retire` that read the old count while it held the mutex
+        // and saw a snapshot still reading does not sleep through this.
+        _ = self.snapshot_done_futex.fetchAdd(1, .release);
         self.retired_mutex.unlock();
+        compat.Futex.wake(&self.snapshot_done_futex, std.math.maxInt(u32));
         for (kept.items) |what| self.freeRetired(what);
         kept.deinit(self.allocator);
     }
@@ -689,7 +706,11 @@ pub const Store = struct {
         if (bytes.len == 0 or self.snapshot_bytes.len == 0) return false;
         const first = @intFromPtr(self.snapshot_bytes.ptr);
         const at = @intFromPtr(bytes.ptr);
-        return at >= first and at + bytes.len <= first + self.snapshot_bytes.len;
+        // No sum of an address and a length: a slice near the top of the address space,
+        // or one that is not a real slice at all, must get "no" and not an overflow trap.
+        if (at < first) return false;
+        const rel = at - first;
+        return rel <= self.snapshot_bytes.len and bytes.len <= self.snapshot_bytes.len - rel;
     }
 
     /// True when `bytes` lie in immutable store-lifetime memory — either the loaded
@@ -1069,10 +1090,32 @@ pub const Store = struct {
             flags,
             timestamp,
         );
+        return self.commitVectorWalRecord(key, record);
+    }
 
-        if (!self.wal.?.writer_started) self.wal_enqueue_mutex.lock();
-        defer if (!self.wal.?.writer_started) self.wal_enqueue_mutex.unlock();
-        self.wal.?.commitRecordBytesForLane(shardIndex(key), record) catch return error.IoError;
+    /// Queue a vector metadata record for `key`.
+    ///
+    /// With the background writer it is queued under the key's shard lock, as the SET or
+    /// DELETE it belongs to was: `checkpoint` reads the length of the log while it holds
+    /// every shard lock, and a record queued in the middle of that could land in the
+    /// prefix the checkpoint drops although the graph was captured without it. In direct
+    /// mode `wal_enqueue_mutex` keeps the record and a checkpoint apart.
+    ///
+    /// The caller holds no shard lock for `key` (it has just written the key through the
+    /// store, which takes and releases that lock).
+    fn commitVectorWalRecord(self: *Store, key: []const u8, record: []const u8) StoreError!void {
+        const w = &self.wal.?;
+        const si = shardIndex(key);
+        if (w.writer_started) {
+            const shard = &self.shards[si];
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            w.commitRecordBytesForLane(si, record) catch return error.IoError;
+        } else {
+            self.wal_enqueue_mutex.lock();
+            defer self.wal_enqueue_mutex.unlock();
+            w.commitRecordBytesForLane(si, record) catch return error.IoError;
+        }
     }
 
     /// Append a vector-delete metadata record to the WAL. The KV deletion is
@@ -1093,10 +1136,7 @@ pub const Store = struct {
             key,
             namespace,
         );
-
-        if (!self.wal.?.writer_started) self.wal_enqueue_mutex.lock();
-        defer if (!self.wal.?.writer_started) self.wal_enqueue_mutex.unlock();
-        self.wal.?.commitRecordBytesForLane(shardIndex(key), record) catch return error.IoError;
+        return self.commitVectorWalRecord(key, record);
     }
 
     /// Lock two keys atomically in stable shard order to avoid deadlocks.
@@ -2017,6 +2057,23 @@ pub const Store = struct {
     ///
     /// A failure before the drop leaves the log complete; restart then replays it over
     /// whichever snapshot is on disk, as after `save` in this mode.
+    ///
+    /// What it costs writers: the flush is waited for with every shard lock held, because
+    /// that is what makes the cut exact. On an idle log it returns at once. Under writes
+    /// it is one fsync of the log, plus the batch the writer is in the middle of, and for
+    /// that long every write and every read that takes a shard lock waits. Weigh that
+    /// before calling this on a timer or from a size trigger under heavy write load.
+    ///
+    /// Vector namespaces: the cut is exact for keys, values and the log, not for the HNSW
+    /// graphs in the snapshot's trailer. A vector write logs its SET and its vector record
+    /// first and updates the graph afterwards, outside any shard lock (at once, or later
+    /// for an async namespace). A checkpoint that falls in between drops both records and
+    /// saves a graph without the vector; on restart no record is left to mark the key, and
+    /// `reconcileVectorIndexes` keeps the graph as it was loaded, until the namespace is
+    /// rebuilt (`vreindex`). `checkpointSync` and the WAL size trigger have the same gap
+    /// in direct mode. So do not checkpoint while vector writes are in flight, or reindex
+    /// the namespaces written during one. Closing the gap takes the graph update and the
+    /// log record under one lock, which is the vector layer's to do.
     pub fn checkpoint(self: *Store) !void {
         switch (self.config.persistence) {
             .none => return error.PersistenceDisabled,
@@ -2029,7 +2086,7 @@ pub const Store = struct {
                 self.wal_enqueue_mutex.lock();
                 defer self.wal_enqueue_mutex.unlock();
 
-                var sealed: usize = 0;
+                var sealed: u64 = 0;
                 try self.writeSnapshotSealing(&sealed);
                 try w.dropPrefix(sealed);
             },
@@ -2489,7 +2546,7 @@ pub const Store = struct {
 
     /// `writeSnapshot`; with `sealed`, also reports the length of the WAL prefix the listed
     /// state covers (background WAL writer only), taken while every shard is locked.
-    fn writeSnapshotSealing(self: *Store, sealed: ?*usize) !void {
+    fn writeSnapshotSealing(self: *Store, sealed: ?*u64) !void {
         self.snapshot_mutex.lock();
         defer self.snapshot_mutex.unlock();
 
@@ -2717,7 +2774,7 @@ pub const Store = struct {
             // A handle of its own: reads through one synchronous handle wait for each other.
             const file = try compat.Dir.openFile(core.compat.cwd(), self.path, .{ .mode = .read_only });
             defer compat.File.close(file);
-            if (try file.readPositionalAll(core.compat.io(), self.dest, self.offset) != self.dest.len) {
+            if (try compat.File.readPositionalAll(file, self.dest, self.offset) != self.dest.len) {
                 return error.Corruption;
             }
         }
@@ -4590,6 +4647,11 @@ test "what a store was opened from stays where it is, whatever is written after"
     try testing.expect(store.inSnapshot(c));
     try testing.expect(!store.inSnapshot("first of a"));
     try testing.expect(!store.inSnapshot(a[0..0]));
+    // A slice that would end past the top of the address space is not in the snapshot,
+    // and asking is not an overflow trap. Neither slice here is ever read.
+    const top: [*]const u8 = @ptrFromInt(std.math.maxInt(usize) - 3);
+    try testing.expect(!store.inSnapshot(top[0..64]));
+    try testing.expect(!store.inSnapshot(a.ptr[0 .. store.snapshot_bytes.len + 1]));
 
     // The same length, another length, gone, and a snapshot taken after: none
     // of them touches the bytes the store was opened from.
@@ -4606,6 +4668,100 @@ test "what a store was opened from stays where it is, whatever is written after"
     try testing.expect(!store.inSnapshot(store.get("kept:a").?.value));
     try testing.expect(!store.inSnapshot(store.get("kept:b").?.value));
     try testing.expect(store.get("kept:c") == null);
+}
+
+test "an init that fails in WAL replay gives back what loading the snapshot built up" {
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "failinit");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true };
+
+    {
+        var store = try Store.init(testing.allocator, config);
+        defer store.deinit();
+        var kbuf: [32]u8 = undefined;
+        for (0..200) |i| try store.set(try std.fmt.bufPrint(&kbuf, "k:{d}", .{i}), "in the snapshot", false);
+        try store.save();
+        try store.set("after:1", "in the log", false);
+    }
+
+    // A commit marker with no batch open. Replay refuses the log as corrupt, and by then
+    // the snapshot is loaded and the record in front of the marker is applied.
+    {
+        var marker: [Wal.BATCH_MARKER_LEN]u8 = undefined;
+        Wal.encodeBatchMarker(&marker, .batch_commit, 0);
+        const log = try compat.Dir.openFile(core.compat.cwd(), paths.wal, .{ .mode = .read_write });
+        defer compat.File.close(log);
+        try compat.File.seekTo(log, (try compat.File.stat(log)).size);
+        try compat.File.writeAll(log, &marker);
+    }
+
+    // The testing allocator fails this test if the failed init keeps any of it: the
+    // snapshot's buffer, the arena, the shard tables, the index or the replayed entry.
+    try testing.expectError(error.Corruption, Store.init(testing.allocator, config));
+}
+
+test "with the background writer a vector record is queued under its key's shard lock" {
+    if (!Wal.use_background_writer) return;
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "veclock");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true };
+
+    var store = try Store.init(testing.allocator, config);
+    defer store.deinit();
+    try store.startBackgroundTasks();
+
+    const Appender = struct {
+        store: *Store,
+        delete: bool,
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            self.started.store(true, .release);
+            const result = if (self.delete)
+                self.store.appendVectorDeleteWal("vec:lock:doc", "vec:lock:")
+            else
+                self.store.appendVectorInsertWal("vec:lock:doc", "vec:lock:", "dot", false, false, 1);
+            result catch self.failed.store(true, .release);
+            self.done.store(true, .release);
+        }
+    };
+
+    // `checkpoint` takes its cut of the log with every shard lock held. While this one
+    // is held, as it is then, neither kind of vector record may reach the log.
+    const shard = &store.shards[shardIndex("vec:lock:doc")];
+    for ([_]bool{ false, true }) |delete| {
+        try store.flushWal();
+        const before = try store.walSize();
+        var appender = Appender{ .store = &store, .delete = delete };
+
+        shard.mutex.lock();
+        const thread = std.Thread.spawn(.{}, Appender.run, .{&appender}) catch |e| {
+            shard.mutex.unlock();
+            return e;
+        };
+        while (!appender.started.load(.acquire)) std.Thread.yield() catch {};
+        // Time enough to queue the record, had nothing held it back.
+        core.compat.io().sleep(.fromMilliseconds(30), .awake) catch {};
+        const done_while_held = appender.done.load(.acquire);
+        const size_while_held = store.walSize();
+        shard.mutex.unlock();
+        thread.join();
+
+        try testing.expect(!done_while_held);
+        try testing.expectEqual(before, try size_while_held);
+        try testing.expect(!appender.failed.load(.acquire));
+        try testing.expect((try store.walSize()) > before);
+    }
 }
 
 test "snapshots taken alongside writers hold whole values and nothing that was freed" {
