@@ -808,17 +808,26 @@ fn socketWindowsWriteIovWithTimeout(
 /// Windows AFD read with lazy deadline computation: skips `nowNs()` completely
 /// on synchronous `.SUCCESS` completion when no hard `read_limit_ns` is set, and
 /// calls `nowNs()` only once on `.PENDING`.
+///
+/// `arm_deadline` says whether a read that has to wait starts the frame deadline
+/// (`timeout_ms` from now, kept in `deadline_opt`). An idle read passes false: it
+/// has no frame yet, so only `limit_opt` may end it, however long that is away.
 fn socketWindowsReadWithTimeout(
     event_slot: *?std.os.windows.HANDLE,
     handle: SocketHandle,
     buf: []u8,
     timeout_ms: usize,
+    arm_deadline: bool,
     deadline_opt: *?i128,
     limit_opt: ?i128,
 ) !usize {
     const win = std.os.windows;
     if (limit_opt) |lim| {
-        if (lim <= nowNs()) return error.Timeout;
+        const now = nowNs();
+        if (lim <= now) return error.Timeout;
+        if (deadline_opt.*) |d| {
+            if (d <= now) return error.Timeout;
+        }
     } else if (deadline_opt.*) |d| {
         if (d <= nowNs()) return error.Timeout;
     }
@@ -842,15 +851,18 @@ fn socketWindowsReadWithTimeout(
         .SUCCESS => {},
         .PENDING => {
             const now = nowNs();
-            var d = deadline_opt.* orelse blk: {
-                const computed = now + @as(i128, timeout_ms) * 1_000_000;
-                deadline_opt.* = computed;
-                break :blk computed;
-            };
-            if (limit_opt) |lim| d = @min(d, lim);
-            const remaining = @max(d - now, 0);
-            const timeout: i64 = -@as(i64, @intCast(@min(@divTrunc(remaining + 99, 100), std.math.maxInt(i64))));
-            const waited = win.ntdll.NtWaitForSingleObject(event, .FALSE, &timeout);
+            var until: ?i128 = deadline_opt.*;
+            if (until == null and arm_deadline) {
+                until = now + @as(i128, timeout_ms) * 1_000_000;
+                deadline_opt.* = until;
+            }
+            if (limit_opt) |lim| until = if (until) |d| @min(d, lim) else lim;
+            // Relative, in 100 ns units; none at all waits for as long as it takes.
+            const timeout: ?i64 = if (until) |d|
+                -@as(i64, @intCast(@min(@divTrunc(@max(d - now, 0) + 99, 100), std.math.maxInt(i64))))
+            else
+                null;
+            const waited = win.ntdll.NtWaitForSingleObject(event, .FALSE, if (timeout) |*t| t else null);
             if (waited != .SUCCESS) {
                 var cancel_iosb: win.IO_STATUS_BLOCK = undefined;
                 _ = win.ntdll.NtCancelIoFileEx(handle, &iosb, &cancel_iosb);
@@ -1063,6 +1075,7 @@ pub const net = if (wasm_target) struct {} else struct {
                         handle,
                         buf,
                         self.read_timeout_ms,
+                        self.read_lazy_deadline,
                         &self.read_deadline_ns,
                         self.read_limit_ns,
                     );
@@ -1422,6 +1435,51 @@ test "Stream.shutdown from another thread wakes a blocked reader" {
     const elapsed_ms = @divTrunc(nowNs() - started, 1_000_000);
     if (result) |n| try testing.expectEqual(@as(usize, 0), n) else |_| {}
     try testing.expect(elapsed_ms < 4_000);
+}
+
+test "an idle read under a session limit waits for the limit, the rest of the frame does not" {
+    if (comptime wasm_target) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const listen_addr = try net.Address.parseIp("127.0.0.1", 0);
+    var listener = try listen_addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+    const bound_port = listener.inner.socket.address.getPort();
+
+    // A peer that is silent for 400 ms, sends one byte of a frame, and never the rest.
+    const Peer = struct {
+        port: u16,
+        done: *std.atomic.Value(bool),
+        fn run(p: @This()) void {
+            var s = net.tcpConnectToAddress(net.Address.initIp4(.{ 127, 0, 0, 1 }, p.port)) catch return;
+            defer s.close();
+            const t0 = nowNs();
+            while (nowNs() - t0 < 400 * 1_000_000) std.Thread.yield() catch {};
+            s.writeAll("x") catch return;
+            while (!p.done.load(.acquire)) std.Thread.yield() catch {};
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    const peer = try std.Thread.spawn(.{}, Peer.run, .{Peer{ .port = bound_port, .done = &done }});
+    defer peer.join();
+    defer done.store(true, .release);
+
+    var conn = try listener.accept();
+    defer conn.stream.close();
+
+    // What an authenticated subscriber is: a limit far away (its token's expiry) and a
+    // frame deadline of 100 ms that has nothing to time while no frame has begun.
+    conn.stream.read_limit_ns = nowNs() + 8_000 * 1_000_000;
+    conn.stream.beginRead(100, true);
+    var buf: [16]u8 = undefined;
+    const started = nowNs();
+    try testing.expectEqual(@as(usize, 1), try conn.stream.read(&buf));
+    try testing.expect(nowNs() - started >= 300 * 1_000_000);
+
+    // That byte began a frame, so what is left of it is on the frame deadline.
+    const resumed = nowNs();
+    try testing.expectError(error.Timeout, conn.stream.read(&buf));
+    try testing.expect(nowNs() - resumed < 4_000 * 1_000_000);
 }
 
 test "setNoDelay actually enables TCP_NODELAY in the kernel" {
