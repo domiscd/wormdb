@@ -628,6 +628,45 @@ pub const Store = struct {
         return n;
     }
 
+    /// Where a slab's bytes are: `lo` up to, not including, `hi`.
+    pub const SlabRange = struct { lo: usize, hi: usize };
+
+    /// The marked slabs (`markSparseSlabs`), sorted by address, in a slice of
+    /// `a`'s. An entry an embedder reads in place needs `relocate` only if its
+    /// bytes fall in one of them, which the embedder can tell without a lookup.
+    pub fn markedRanges(self: *Store, a: std.mem.Allocator) error{OutOfMemory}![]SlabRange {
+        self.live_slab_mutex.lock();
+        defer self.live_slab_mutex.unlock();
+        var list: std.ArrayList(SlabRange) = .empty;
+        errdefer list.deinit(a);
+        for (self.live_slabs[0..self.live_slab_count.load(.monotonic)]) |*s| {
+            if (!s.marked.load(.monotonic)) continue;
+            const lo = s.ptr.load(.monotonic);
+            try list.append(a, .{ .lo = lo, .hi = lo + s.len.load(.monotonic) });
+        }
+        std.mem.sortUnstable(SlabRange, list.items, {}, struct {
+            fn lessThan(_: void, x: SlabRange, y: SlabRange) bool {
+                return x.lo < y.lo;
+            }
+        }.lessThan);
+        return list.toOwnedSlice(a);
+    }
+
+    /// True when `addr` is in one of `ranges`, as `markedRanges` returns them.
+    pub fn inRanges(ranges: []const SlabRange, addr: usize) bool {
+        var lo: usize = 0;
+        var hi: usize = ranges.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (addr < ranges[mid].lo) {
+                hi = mid;
+            } else if (addr >= ranges[mid].hi) {
+                lo = mid + 1;
+            } else return true;
+        }
+        return false;
+    }
+
     /// End what `markSparseSlabs` started. A slab whose entries could not all
     /// be moved is vouched for again.
     pub fn unmarkSlabs(self: *Store) void {
@@ -5727,6 +5766,14 @@ test "entries left in a mostly empty slab are moved out, and the slab freed" {
         try testing.expect(now.value.ptr != old.ptr);
         try testing.expect(store.isStable(now.value));
         try testing.expectEqualSlices(u8, &kept, now.value);
+        // Which bytes are being moved can be told from their address alone.
+        const ranges = try store.markedRanges(testing.allocator);
+        defer testing.allocator.free(ranges);
+        try testing.expectEqual(@as(usize, 1), ranges.len);
+        try testing.expect(Store.inRanges(ranges, @intFromPtr(old.ptr)));
+        try testing.expect(!Store.inRanges(ranges, @intFromPtr(now.value.ptr)));
+        try testing.expect(!Store.inRanges(ranges, ranges[0].hi));
+        try testing.expect(!Store.inRanges(ranges, ranges[0].lo -| 1));
         try testing.expect(try store.relocate("kept:0") == null);
         try testing.expect(try store.relocate(reclaimTestKey(&kbuf, 0)) == null);
         // The rest go in one sweep.
