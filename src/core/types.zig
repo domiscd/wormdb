@@ -29,6 +29,11 @@ pub const Entry = struct {
     value: []const u8,
     timestamp: Timestamp,
     flags: EntryFlags,
+    /// The store's live slab that holds this entry with its key and value, or
+    /// `no_slab`. In memory only, like `arena_owned`: never written to disk.
+    slab: u16 = no_slab,
+
+    pub const no_slab: u16 = std.math.maxInt(u16);
 
     pub fn init(allocator: std.mem.Allocator, key: []const u8, value: []const u8, is_worm: bool) !Entry {
         return .{
