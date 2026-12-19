@@ -157,14 +157,27 @@ pub const Store = struct {
     /// on disk. The key and value of every snapshot-loaded entry are slices of it,
     /// so loading copies each byte once, straight from the file to where it stays.
     snapshot_bytes: []u8 = &.{},
-    /// Append-only immutable live value slabs: new entries and large values (`>= 256 B`)
-    /// allocate `[Entry | key | value]` in one contiguous bump slot whose address stays
-    /// valid and immutable until `Store.deinit()`, letting callers borrow live values
-    /// zero-copy via `isStable()` without duplicating vectors during live ingest.
+    /// Append-only immutable live value slabs: new entries and large values (`>= 64 B`)
+    /// allocate `[Entry | key | value]` in one contiguous bump slot whose bytes never
+    /// change, letting callers borrow live values zero-copy via `isStable()` without
+    /// duplicating vectors during live ingest. A slab stays allocated until every entry
+    /// placed in it has been replaced or deleted and the embedder calls `reclaimSlabs`,
+    /// or until `Store.deinit()`.
     live_slab_mutex: core.compat.Mutex = .{},
-    live_slabs: [MAX_LIVE_SLABS]LiveSlab = undefined,
+    live_slabs: [MAX_LIVE_SLABS]LiveSlab = @splat(.{}),
+    /// Slots of `live_slabs` ever used. A slot whose slab was given back has
+    /// `len == 0` and takes the next new slab.
     live_slab_count: std.atomic.Value(usize) = .init(0),
+    /// The slot being filled, and how far.
+    live_slab_cur: usize = 0,
     live_slab_pos: usize = 0,
+    /// Slabs allocated now, and their bytes. Under `live_slab_mutex`.
+    live_slabs_held: usize = 0,
+    live_slab_bytes: std.atomic.Value(usize) = .init(0),
+    /// Slabs with no entry left, waiting for `reclaimSlabs`.
+    drained_slabs: std.atomic.Value(usize) = .init(0),
+    /// Bytes `reclaimSlabs` has given back since the store was opened.
+    reclaimed_slab_bytes: std.atomic.Value(usize) = .init(0),
     /// Optional HNSW registry back-reference. Attached by main.zig after
     /// both objects exist; snapshot write/load use it when present.
     vector_registry: ?*NamespaceRegistry = null,
@@ -233,10 +246,54 @@ pub const Store = struct {
     }
 
     const MAX_LIVE_SLABS: usize = 2048;
+    comptime {
+        std.debug.assert(MAX_LIVE_SLABS < Entry.no_slab);
+    }
     const LiveSlab = struct {
-        ptr: [*]align(8) u8,
-        len: usize,
+        /// Read without a lock by `isStable`. Set `ptr` before `len`; to give
+        /// the slab back, clear `len` before freeing it.
+        ptr: std.atomic.Value(usize) = .init(0),
+        len: std.atomic.Value(usize) = .init(0),
+        /// Entries placed here that are in the store, or kept for a snapshot
+        /// that is still reading them. Under `live_slab_mutex`.
+        live: u32 = 0,
+        /// `live` reached 0 and the slab is not being filled: `reclaimSlabs`
+        /// may free it. Under `live_slab_mutex`.
+        drained: bool = false,
+        /// Bytes of the entries counted in `live`, and how far the slab was
+        /// filled before the next one was started. Under `live_slab_mutex`.
+        live_bytes: usize = 0,
+        used: usize = 0,
+        /// Its entries are being moved out (`markSparseSlabs`): `isStable`
+        /// no longer vouches for its bytes.
+        marked: std.atomic.Value(bool) = .init(false),
     };
+
+    /// Slab memory, for STATUS-like reporting.
+    pub const SlabStats = struct {
+        /// Slabs allocated now, and their bytes.
+        slabs: usize,
+        bytes: usize,
+        /// Slabs with no entry left that `reclaimSlabs` has not freed yet.
+        drained: usize,
+        /// Bytes of entries gone from slabs that are mostly gone but still
+        /// hold some (`sparseSlabBytes`).
+        sparse_bytes: usize,
+        /// Bytes `reclaimSlabs` has given back since the store was opened.
+        reclaimed_bytes: usize,
+    };
+
+    pub fn slabStats(self: *Store) SlabStats {
+        self.live_slab_mutex.lock();
+        defer self.live_slab_mutex.unlock();
+        return .{
+            .slabs = self.live_slabs_held,
+            .bytes = self.live_slab_bytes.load(.monotonic),
+            .drained = self.drained_slabs.load(.monotonic),
+            .sparse_bytes = self.sparseBytesLocked(),
+            .reclaimed_bytes = self.reclaimed_slab_bytes.load(.monotonic),
+        };
+    }
 
     const MAX_SEGMENTS: usize = 8;
     const NamedSegment = struct { name: []const u8, seg: *const Segment };
@@ -417,11 +474,18 @@ pub const Store = struct {
         if (self.snapshot_bytes.len > 0) self.allocator.free(self.snapshot_bytes);
         self.snapshot_bytes = &.{};
         const n_slabs = self.live_slab_count.load(.acquire);
-        for (self.live_slabs[0..n_slabs]) |slab| {
-            self.allocator.free(slab.ptr[0..slab.len]);
+        for (self.live_slabs[0..n_slabs]) |*slab| {
+            const len = slab.len.load(.acquire);
+            if (len == 0) continue;
+            self.allocator.free(slabBytes(slab.ptr.load(.acquire), len));
+            slab.* = .{};
         }
         self.live_slab_count.store(0, .release);
+        self.live_slab_cur = 0;
         self.live_slab_pos = 0;
+        self.live_slabs_held = 0;
+        self.live_slab_bytes.store(0, .release);
+        self.drained_slabs.store(0, .release);
         self.seq_hints = @splat(.{});
     }
 
@@ -430,17 +494,20 @@ pub const Store = struct {
     /// (caller falls back to normal heap allocation).
     fn createStableEntry(self: *Store, key: []const u8, value: []const u8, is_worm: bool, timestamp: u64) StoreError!?*Entry {
         const entry_size = @sizeOf(Entry);
-        const total_raw = std.math.add(usize, entry_size, std.math.add(usize, key.len, value.len) catch return error.OutOfMemory) catch return error.OutOfMemory;
-        const need = std.mem.alignForward(usize, total_raw, @alignOf(Entry));
+        const need = slotSize(key.len, value.len) orelse return error.OutOfMemory;
 
         self.live_slab_mutex.lock();
         defer self.live_slab_mutex.unlock();
 
-        var slab_count = self.live_slab_count.load(.monotonic);
-        if (slab_count == 0 or self.live_slab_pos + need > self.live_slabs[slab_count - 1].len) {
-            if (slab_count >= MAX_LIVE_SLABS) return null;
+        const slab_count = self.live_slab_count.load(.monotonic);
+        if (slab_count == 0 or self.live_slab_pos + need > self.live_slabs[self.live_slab_cur].len.load(.monotonic)) {
+            // A slot whose slab was given back, else the next one.
+            const slot = for (self.live_slabs[0..slab_count], 0..) |*s, i| {
+                if (s.len.load(.monotonic) == 0) break i;
+            } else slab_count;
+            if (slot >= MAX_LIVE_SLABS) return null;
             // Gentle ramp so small test stores stay compact while 100k-1M ingest uses 4-8 MiB slabs.
-            const base_cap: usize = switch (slab_count) {
+            const base_cap: usize = switch (self.live_slabs_held) {
                 0 => 256 * 1024,
                 1 => 512 * 1024,
                 2 => 1 * 1024 * 1024,
@@ -450,15 +517,32 @@ pub const Store = struct {
             };
             const slab_len = @max(base_cap, need);
             const raw = self.allocator.alignedAlloc(u8, .@"8", slab_len) catch return error.OutOfMemory;
-            self.live_slabs[slab_count] = .{ .ptr = raw.ptr, .len = slab_len };
+            // The slab being left may hold no entry by now: nothing else would notice.
+            if (slab_count > 0) {
+                const left = &self.live_slabs[self.live_slab_cur];
+                left.used = self.live_slab_pos;
+                if (left.len.load(.monotonic) != 0 and left.live == 0) self.drainSlabLocked(left);
+            }
+            const s = &self.live_slabs[slot];
+            s.live = 0;
+            s.live_bytes = 0;
+            s.used = 0;
+            s.drained = false;
+            s.marked.store(false, .release);
+            s.ptr.store(@intFromPtr(raw.ptr), .release);
+            s.len.store(slab_len, .release);
+            if (slot == slab_count) self.live_slab_count.store(slab_count + 1, .release);
+            self.live_slab_cur = slot;
             self.live_slab_pos = 0;
-            slab_count += 1;
-            self.live_slab_count.store(slab_count, .release);
+            self.live_slabs_held += 1;
+            _ = self.live_slab_bytes.fetchAdd(slab_len, .monotonic);
         }
 
-        const slab = self.live_slabs[slab_count - 1];
-        const base = slab.ptr + self.live_slab_pos;
+        const slab = &self.live_slabs[self.live_slab_cur];
+        const base: [*]align(8) u8 = @ptrFromInt(slab.ptr.load(.monotonic) + self.live_slab_pos);
         self.live_slab_pos += need;
+        slab.live += 1;
+        slab.live_bytes += need;
 
         const entry: *Entry = @ptrCast(@alignCast(base));
         const key_dst = base + entry_size;
@@ -470,22 +554,249 @@ pub const Store = struct {
             .value = val_dst[0..value.len],
             .timestamp = timestamp,
             .flags = .{ .is_worm = is_worm, .is_deleted = false, .arena_owned = true },
+            .slab = @intCast(self.live_slab_cur),
         };
         return entry;
     }
 
+    /// Bytes `[Entry | key | value]` takes in a live slab.
+    fn slotSize(key_len: usize, value_len: usize) ?usize {
+        const raw = std.math.add(usize, @sizeOf(Entry), std.math.add(usize, key_len, value_len) catch return null) catch return null;
+        return std.mem.alignForward(usize, raw, @alignOf(Entry));
+    }
+
+    fn slabBytes(ptr: usize, len: usize) []align(8) u8 {
+        const p: [*]align(8) u8 = @ptrFromInt(ptr);
+        return p[0..len];
+    }
+
+    /// Caller holds `live_slab_mutex`; `slab` has no entry and is not being filled.
+    fn drainSlabLocked(self: *Store, slab: *LiveSlab) void {
+        if (slab.drained) return;
+        slab.drained = true;
+        _ = self.drained_slabs.fetchAdd(1, .release);
+    }
+
+    /// `entry`, placed in a live slab, is in the store no more and no snapshot
+    /// reads it: one entry fewer keeps its slab.
+    fn releaseSlabEntry(self: *Store, entry: *Entry) void {
+        self.live_slab_mutex.lock();
+        defer self.live_slab_mutex.unlock();
+        const slab = &self.live_slabs[entry.slab];
+        std.debug.assert(slab.live > 0);
+        slab.live -= 1;
+        slab.live_bytes -= slotSize(entry.key.len, entry.value.len).?;
+        if (slab.live == 0 and entry.slab != self.live_slab_cur) self.drainSlabLocked(slab);
+    }
+
+    /// A slab worth emptying: three quarters of it or more are entries that
+    /// have left the store, and it is not being filled. Under `live_slab_mutex`.
+    fn isSparseLocked(self: *const Store, i: usize) bool {
+        const s = &self.live_slabs[i];
+        const len = s.len.load(.monotonic);
+        return len != 0 and !s.drained and i != self.live_slab_cur and s.live > 0 and s.live_bytes * 4 <= len;
+    }
+
+    fn sparseBytesLocked(self: *const Store) usize {
+        var total: usize = 0;
+        for (0..self.live_slab_count.load(.monotonic)) |i| {
+            if (self.isSparseLocked(i)) total += self.live_slabs[i].len.load(.monotonic) - self.live_slabs[i].live_bytes;
+        }
+        return total;
+    }
+
+    /// Bytes of entries that have left the store, in slabs mostly made of them
+    /// that still hold some others: what moving those others out would give back.
+    pub fn sparseSlabBytes(self: *Store) usize {
+        self.live_slab_mutex.lock();
+        defer self.live_slab_mutex.unlock();
+        return self.sparseBytesLocked();
+    }
+
+    /// Mark the slabs worth emptying, and return how many. Until `unmarkSlabs`,
+    /// `isStable` does not vouch for their bytes, so nobody new borrows them,
+    /// and `relocate` and `evacuateMarked` move their entries out.
+    pub fn markSparseSlabs(self: *Store) usize {
+        self.live_slab_mutex.lock();
+        defer self.live_slab_mutex.unlock();
+        var n: usize = 0;
+        for (0..self.live_slab_count.load(.monotonic)) |i| {
+            if (!self.isSparseLocked(i)) continue;
+            self.live_slabs[i].marked.store(true, .seq_cst);
+            n += 1;
+        }
+        return n;
+    }
+
+    /// Where a slab's bytes are: `lo` up to, not including, `hi`.
+    pub const SlabRange = struct { lo: usize, hi: usize };
+
+    /// The marked slabs (`markSparseSlabs`), sorted by address, in a slice of
+    /// `a`'s. An entry an embedder reads in place needs `relocate` only if its
+    /// bytes fall in one of them, which the embedder can tell without a lookup.
+    pub fn markedRanges(self: *Store, a: std.mem.Allocator) error{OutOfMemory}![]SlabRange {
+        self.live_slab_mutex.lock();
+        defer self.live_slab_mutex.unlock();
+        var list: std.ArrayList(SlabRange) = .empty;
+        errdefer list.deinit(a);
+        for (self.live_slabs[0..self.live_slab_count.load(.monotonic)]) |*s| {
+            if (!s.marked.load(.monotonic)) continue;
+            const lo = s.ptr.load(.monotonic);
+            try list.append(a, .{ .lo = lo, .hi = lo + s.len.load(.monotonic) });
+        }
+        std.mem.sortUnstable(SlabRange, list.items, {}, struct {
+            fn lessThan(_: void, x: SlabRange, y: SlabRange) bool {
+                return x.lo < y.lo;
+            }
+        }.lessThan);
+        return list.toOwnedSlice(a);
+    }
+
+    /// True when `addr` is in one of `ranges`, as `markedRanges` returns them.
+    pub fn inRanges(ranges: []const SlabRange, addr: usize) bool {
+        var lo: usize = 0;
+        var hi: usize = ranges.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (addr < ranges[mid].lo) {
+                hi = mid;
+            } else if (addr >= ranges[mid].hi) {
+                lo = mid + 1;
+            } else return true;
+        }
+        return false;
+    }
+
+    /// End what `markSparseSlabs` started. A slab whose entries could not all
+    /// be moved is vouched for again.
+    pub fn unmarkSlabs(self: *Store) void {
+        self.live_slab_mutex.lock();
+        defer self.live_slab_mutex.unlock();
+        for (self.live_slabs[0..self.live_slab_count.load(.monotonic)]) |*s| s.marked.store(false, .release);
+    }
+
+    /// Caller holds `shard`'s lock, and `entry` is the entry it holds for its
+    /// key: put a copy in the slab being filled in its place. Nothing is
+    /// logged, since key, value, flags and timestamp stay the same.
+    fn moveEntryLocked(self: *Store, shard: *Shard, entry: *Entry, kh: u64) StoreError!?StableSlice {
+        try self.shardReservePutLocked(shard, entry.key);
+        const moved = (try self.createStableEntry(entry.key, entry.value, entry.flags.is_worm, entry.timestamp)) orelse return null;
+        moved.flags = entry.flags;
+        self.shardPutReservedLockedHash(shard, moved, kh);
+        return .{ .key = moved.key, .value = moved.value };
+    }
+
+    /// Move `key`'s entry out of a marked slab (`markSparseSlabs`) and return
+    /// where it is now: null when it is in no marked slab, or there is no room.
+    /// As for a replaced entry, the old bytes stay readable until the next
+    /// `reclaimSlabs`, by which time the caller has re-pointed what it holds.
+    pub fn relocate(self: *Store, key: []const u8) StoreError!?StableSlice {
+        const kh = keyHash(key);
+        const shard = &self.shards[shardIndexFromHash(kh)];
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        const entry = shard.getByHash(key, kh) orelse return null;
+        if (entry.slab == Entry.no_slab or !self.live_slabs[entry.slab].marked.load(.acquire)) return null;
+        return self.moveEntryLocked(shard, entry, kh);
+    }
+
+    /// Move every entry still in a marked slab, and return how many moved.
+    /// It is for entries nobody reads in place: whoever does has moved them
+    /// with `relocate`, and re-pointed itself, before this is called.
+    pub fn evacuateMarked(self: *Store) StoreError!usize {
+        var moved: usize = 0;
+        const slots = self.live_slab_count.load(.acquire);
+        for (0..slots) |i| {
+            const s = &self.live_slabs[i];
+            if (!s.marked.load(.acquire)) continue;
+            // A marked slab is not being filled, and it is not freed before the
+            // caller's next `reclaimSlabs`: its slots stay as they are.
+            const base = s.ptr.load(.acquire);
+            const used = blk: {
+                self.live_slab_mutex.lock();
+                defer self.live_slab_mutex.unlock();
+                break :blk s.used;
+            };
+            var pos: usize = 0;
+            while (pos < used) {
+                const entry: *Entry = @ptrFromInt(base + pos);
+                pos += slotSize(entry.key.len, entry.value.len).?;
+                const kh = keyHash(entry.key);
+                const shard = &self.shards[shardIndexFromHash(kh)];
+                shard.mutex.lock();
+                defer shard.mutex.unlock();
+                // Only the entry the store holds for its key is moved.
+                if (shard.getByHash(entry.key, kh) != entry) continue;
+                if (try self.moveEntryLocked(shard, entry, kh) != null) moved += 1;
+            }
+        }
+        return moved;
+    }
+
+    /// Free every live slab none of whose entries is in the store any more, and
+    /// return how many bytes that gave back.
+    ///
+    /// `isStable` vouches for bytes while the entry that holds them is in the
+    /// store. Once that entry is replaced or deleted its bytes stay readable
+    /// until this is next called, and no longer: whoever calls it must hold no
+    /// pointer into an entry that has left the store. A store whose embedder
+    /// never calls it keeps every slab until `deinit`, as before.
+    pub fn reclaimSlabs(self: *Store) usize {
+        if (self.drained_slabs.load(.acquire) == 0) return 0;
+        var total: usize = 0;
+        // A few at a time, freed with the mutex let go: writers placing new
+        // entries wait for the list, not for the allocator.
+        while (true) {
+            var batch: [32][]align(8) u8 = undefined;
+            var n: usize = 0;
+            {
+                self.live_slab_mutex.lock();
+                defer self.live_slab_mutex.unlock();
+                const used = self.live_slab_count.load(.monotonic);
+                for (self.live_slabs[0..used]) |*s| {
+                    if (!s.drained) continue;
+                    const len = s.len.load(.monotonic);
+                    // `isStable` stops vouching for the slab before it is freed.
+                    s.len.store(0, .seq_cst);
+                    batch[n] = slabBytes(s.ptr.swap(0, .seq_cst), len);
+                    s.drained = false;
+                    n += 1;
+                    self.live_slabs_held -= 1;
+                    _ = self.live_slab_bytes.fetchSub(len, .monotonic);
+                    _ = self.drained_slabs.fetchSub(1, .monotonic);
+                    if (n == batch.len) break;
+                }
+                // Slots left empty at the end need no scan.
+                var top = used;
+                while (top > 0 and top - 1 != self.live_slab_cur and self.live_slabs[top - 1].len.load(.monotonic) == 0) top -= 1;
+                if (top != used) self.live_slab_count.store(top, .release);
+            }
+            for (batch[0..n]) |bytes| {
+                total += bytes.len;
+                self.allocator.free(bytes);
+            }
+            if (n < batch.len) break;
+        }
+        _ = self.reclaimed_slab_bytes.fetchAdd(total, .monotonic);
+        return total;
+    }
+
     pub fn destroyEntry(self: *Store, entry: *Entry) void {
-        // Arena-owned entries are reclaimed wholesale when the arena dies; a
+        // A live-slab entry is counted out of its slab, which is freed once it
+        // holds none (`reclaimSlabs`).
+        if (entry.slab != Entry.no_slab) return self.retire(.{ .slab_entry = entry });
+        // Snapshot-arena entries are reclaimed wholesale when the arena dies; a
         // deleted/superseded one just sits unused in it until then.
         if (entry.flags.arena_owned) return;
         self.retire(.{ .entry = entry });
     }
 
-    /// Memory a writer has taken out of the live set: a whole entry, or the old
-    /// value of one that got a new value.
+    /// Memory a writer has taken out of the live set: a whole entry, the old
+    /// value of one that got a new value, or an entry in a live slab.
     const Retired = union(enum) {
         entry: *Entry,
         bytes: []const u8,
+        slab_entry: *Entry,
     };
 
     /// Free `what`, unless a snapshot is still reading the live entries: then it
@@ -532,6 +843,7 @@ pub const Store = struct {
                 self.allocator.destroy(entry);
             },
             .bytes => |bytes| self.allocator.free(bytes),
+            .slab_entry => |entry| self.releaseSlabEntry(entry),
         }
     }
 
@@ -713,10 +1025,12 @@ pub const Store = struct {
         return rel <= self.snapshot_bytes.len and bytes.len <= self.snapshot_bytes.len - rel;
     }
 
-    /// True when `bytes` lie in immutable store-lifetime memory — either the loaded
-    /// snapshot (`snapshot_bytes`) or an append-only live value slab (`live_slabs`).
-    /// Such bytes are never modified in place and never freed until `Store.deinit()`,
-    /// so callers may safely borrow pointers into them without holding any lock.
+    /// True when `bytes` lie in immutable memory — either the loaded snapshot
+    /// (`snapshot_bytes`) or an append-only live value slab (`live_slabs`). Such
+    /// bytes are never modified in place, so callers may borrow pointers into them
+    /// without holding any lock. Snapshot bytes stay until `Store.deinit()`. Slab
+    /// bytes stay while their entry is in the store, and after that until the next
+    /// `reclaimSlabs` call.
     pub fn isStable(self: *const Store, bytes: []const u8) bool {
         if (bytes.len == 0) return false;
         if (self.inSnapshot(bytes)) return true;
@@ -727,13 +1041,17 @@ pub const Store = struct {
         var i: usize = n;
         while (i > 0) {
             i -= 1;
-            const slab = self.live_slabs[i];
-            const lo = @intFromPtr(slab.ptr);
+            const slab = &self.live_slabs[i];
+            // `len` first: a slab given back is cleared before it is freed.
+            const len = slab.len.load(.acquire);
+            if (len == 0) continue;
+            const lo = slab.ptr.load(.acquire);
             // As in `inSnapshot`: no sum of an address and a length, so a slice that
             // would end past the top of the address space gets "no", not an overflow trap.
             if (at < lo) continue;
             const rel = at - lo;
-            if (rel <= slab.len and bytes.len <= slab.len - rel) return true;
+            // Bytes about to be moved (`markSparseSlabs`) are not vouched for.
+            if (rel <= len and bytes.len <= len - rel) return !slab.marked.load(.acquire);
         }
         return false;
     }
@@ -4642,8 +4960,8 @@ test "isStable knows a live slab from the heap, and a slice that cannot be one" 
     // a slab and runs off its end: "no" for both, and no overflow trap. Neither is read.
     const top: [*]const u8 = @ptrFromInt(std.math.maxInt(usize) - 3);
     try testing.expect(!store.isStable(top[0..64]));
-    const slab = store.live_slabs[0];
-    try testing.expect(!store.isStable(in_slab.ptr[0 .. slab.len + 1]));
+    const slab_len = store.live_slabs[0].len.load(.monotonic);
+    try testing.expect(!store.isStable(in_slab.ptr[0 .. slab_len + 1]));
 }
 
 test "what a store was opened from stays where it is, whatever is written after" {
@@ -5259,4 +5577,225 @@ test "Store OrderedIndex concurrent inserts, overwrites, deletes, and prefix sca
 
     // Final consistency: OrderedIndex count must exactly match Store live key count.
     try testing.expectEqual(store.count(), store.countPrefix(""));
+}
+
+fn reclaimTestKey(buf: []u8, i: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "slab:{d}", .{i}) catch unreachable;
+}
+
+test "a live slab is given back once none of its entries is in the store" {
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "reclaim");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = false };
+
+    var kbuf: [32]u8 = undefined;
+    var value: [1000]u8 = @splat('v');
+    {
+        var store = try Store.init(testing.allocator, config);
+        defer store.deinit();
+
+        // The first slab holds 256 KiB: 300 values of 1000 bytes fill it and start the next.
+        for (0..300) |i| try store.set(reclaimTestKey(&kbuf, i), &value, false);
+        try testing.expectEqual(@as(usize, 2), store.slabStats().slabs);
+        const first = store.get(reclaimTestKey(&kbuf, 0)).?.value;
+        try testing.expect(store.isStable(first));
+        // Nothing has left the store: nothing to give back.
+        try testing.expectEqual(@as(usize, 0), store.reclaimSlabs());
+
+        // Every key gets a new value, placed in the second slab: the first holds nothing now.
+        value[0] = 'w';
+        for (0..300) |i| try store.set(reclaimTestKey(&kbuf, i), &value, false);
+        const before = store.slabStats();
+        try testing.expectEqual(@as(usize, 1), before.drained);
+        const freed = store.reclaimSlabs();
+        try testing.expectEqual(@as(usize, 256 * 1024), freed);
+        const after = store.slabStats();
+        try testing.expectEqual(@as(usize, 1), after.slabs);
+        try testing.expectEqual(@as(usize, 0), after.drained);
+        try testing.expectEqual(before.bytes - freed, after.bytes);
+        try testing.expectEqual(freed, after.reclaimed_bytes);
+        try testing.expect(!store.isStable(first));
+        // Once is enough.
+        try testing.expectEqual(@as(usize, 0), store.reclaimSlabs());
+
+        for (0..300) |i| {
+            const v = store.get(reclaimTestKey(&kbuf, i)).?.value;
+            try testing.expectEqual(@as(usize, 1000), v.len);
+            try testing.expectEqual(@as(u8, 'w'), v[0]);
+            try testing.expect(store.isStable(v));
+        }
+
+        // A slot given back takes the next slab.
+        value[0] = 'x';
+        for (0..600) |i| try store.set(reclaimTestKey(&kbuf, i), &value, false);
+        try testing.expect(store.slabStats().slabs >= 2);
+        try store.flushWal();
+    }
+
+    // A restart replays both values of the first 300 keys, then the third:
+    // the slabs that held what was replaced come back out of the replay with nothing in them.
+    var reopened = try Store.init(testing.allocator, config);
+    defer reopened.deinit();
+    try testing.expect(reopened.slabStats().drained > 0);
+    try testing.expect(reopened.reclaimSlabs() > 0);
+    for (0..600) |i| {
+        const v = reopened.get(reclaimTestKey(&kbuf, i)).?.value;
+        try testing.expectEqual(@as(u8, 'x'), v[0]);
+        try testing.expect(reopened.isStable(v));
+    }
+}
+
+test "the slab being filled is not given back, even with nothing left in it" {
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "reclaimcur");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    var store = try Store.init(testing.allocator, .{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = false });
+    defer store.deinit();
+
+    var kbuf: [32]u8 = undefined;
+    const value: [100]u8 = @splat('v');
+    for (0..10) |i| try store.set(reclaimTestKey(&kbuf, i), &value, false);
+    for (0..10) |i| try store.delete(reclaimTestKey(&kbuf, i));
+    try testing.expectEqual(@as(usize, 0), store.slabStats().drained);
+    try testing.expectEqual(@as(usize, 0), store.reclaimSlabs());
+    try store.set("slab:after", &value, false);
+    try testing.expect(store.isStable(store.get("slab:after").?.value));
+    try testing.expectEqual(@as(usize, 1), store.slabStats().slabs);
+
+    // Left for the next one with nothing in it, it is drained there and then.
+    try store.delete("slab:after");
+    const big: [300 * 1024]u8 = @splat('b');
+    try store.set("slab:big", &big, false);
+    try testing.expectEqual(@as(usize, 1), store.slabStats().drained);
+    try testing.expectEqual(@as(usize, 256 * 1024), store.reclaimSlabs());
+    try testing.expectEqualSlices(u8, &big, store.get("slab:big").?.value);
+}
+
+const ReplaceWhileCut = struct {
+    var drained_during: usize = std.math.maxInt(usize);
+    var failed = false;
+
+    fn run(store: *Store) void {
+        var kbuf: [32]u8 = undefined;
+        const value: [1000]u8 = @splat('n');
+        for (0..300) |i| store.set(reclaimTestKey(&kbuf, i), &value, false) catch {
+            failed = true;
+        };
+        drained_during = store.slabStats().drained;
+    }
+};
+
+test "a slab a snapshot still reads is given back only after it is done" {
+    if (!Wal.use_background_writer) return;
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "reclaimsnap");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    var store = try Store.init(testing.allocator, .{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true });
+    defer store.deinit();
+    try store.startBackgroundTasks();
+
+    var kbuf: [32]u8 = undefined;
+    const value: [1000]u8 = @splat('o');
+    for (0..300) |i| try store.set(reclaimTestKey(&kbuf, i), &value, false);
+
+    ReplaceWhileCut.drained_during = std.math.maxInt(usize);
+    ReplaceWhileCut.failed = false;
+    store.after_snapshot_cut_for_test = ReplaceWhileCut.run;
+    try store.checkpoint();
+    store.after_snapshot_cut_for_test = null;
+    try testing.expect(!ReplaceWhileCut.failed);
+    // Every old value was replaced while the snapshot was writing them out: none was let go.
+    try testing.expectEqual(@as(usize, 0), ReplaceWhileCut.drained_during);
+    // Now it is done with them.
+    try testing.expectEqual(@as(usize, 1), store.slabStats().drained);
+    try testing.expectEqual(@as(usize, 256 * 1024), store.reclaimSlabs());
+    try testing.expectEqual(@as(u8, 'n'), store.get(reclaimTestKey(&kbuf, 7)).?.value[0]);
+    try store.flushWal();
+
+    // The snapshot has the values of its cut, the log the ones written after it.
+    var reopened = try Store.init(testing.allocator, .{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true });
+    defer reopened.deinit();
+    try testing.expectEqual(@as(u8, 'n'), reopened.get(reclaimTestKey(&kbuf, 299)).?.value[0]);
+}
+
+test "entries left in a mostly empty slab are moved out, and the slab freed" {
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "evacuate");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = false };
+
+    var kbuf: [32]u8 = undefined;
+    var value: [1000]u8 = @splat('v');
+    const kept: [1000]u8 = @splat('k');
+    {
+        var store = try Store.init(testing.allocator, config);
+        defer store.deinit();
+
+        // Every 50th key has a neighbour that stays: five of them land in the first slab.
+        for (0..300) |i| {
+            try store.set(reclaimTestKey(&kbuf, i), &value, false);
+            if (i % 50 == 0) try store.set(try std.fmt.bufPrint(&kbuf, "kept:{d}", .{i}), &kept, false);
+        }
+        value[0] = 'w';
+        for (0..300) |i| try store.set(reclaimTestKey(&kbuf, i), &value, false);
+
+        // The first slab is mostly gone, but what stays keeps it.
+        try testing.expectEqual(@as(usize, 0), store.slabStats().drained);
+        try testing.expectEqual(@as(usize, 0), store.reclaimSlabs());
+        try testing.expect(store.sparseSlabBytes() > 200 * 1024);
+
+        const wal_before = try store.walSize();
+        try testing.expectEqual(@as(usize, 1), store.markSparseSlabs());
+        const old = store.get("kept:0").?.value;
+        try testing.expect(!store.isStable(old));
+        // Whoever reads one in place moves it and reads it where it went.
+        const now = (try store.relocate("kept:0")).?;
+        try testing.expect(now.value.ptr != old.ptr);
+        try testing.expect(store.isStable(now.value));
+        try testing.expectEqualSlices(u8, &kept, now.value);
+        // Which bytes are being moved can be told from their address alone.
+        const ranges = try store.markedRanges(testing.allocator);
+        defer testing.allocator.free(ranges);
+        try testing.expectEqual(@as(usize, 1), ranges.len);
+        try testing.expect(Store.inRanges(ranges, @intFromPtr(old.ptr)));
+        try testing.expect(!Store.inRanges(ranges, @intFromPtr(now.value.ptr)));
+        try testing.expect(!Store.inRanges(ranges, ranges[0].hi));
+        try testing.expect(!Store.inRanges(ranges, ranges[0].lo -| 1));
+        try testing.expect(try store.relocate("kept:0") == null);
+        try testing.expect(try store.relocate(reclaimTestKey(&kbuf, 0)) == null);
+        // The rest go in one sweep.
+        try testing.expectEqual(@as(usize, 4), try store.evacuateMarked());
+        store.unmarkSlabs();
+        try testing.expectEqual(wal_before, try store.walSize());
+
+        try testing.expectEqual(@as(usize, 1), store.slabStats().drained);
+        try testing.expectEqual(@as(usize, 256 * 1024), store.reclaimSlabs());
+        try testing.expectEqual(@as(usize, 0), store.sparseSlabBytes());
+        var i: usize = 0;
+        while (i < 300) : (i += 50) {
+            const v = store.get(try std.fmt.bufPrint(&kbuf, "kept:{d}", .{i})).?.value;
+            try testing.expectEqualSlices(u8, &kept, v);
+            try testing.expect(store.isStable(v));
+        }
+        try store.flushWal();
+    }
+
+    var reopened = try Store.init(testing.allocator, config);
+    defer reopened.deinit();
+    try testing.expectEqualSlices(u8, &kept, reopened.get("kept:250").?.value);
+    try testing.expectEqual(@as(u8, 'w'), reopened.get(reclaimTestKey(&kbuf, 299)).?.value[0]);
+    try testing.expectEqual(@as(usize, 306), reopened.count());
 }
